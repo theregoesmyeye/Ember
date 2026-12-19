@@ -401,6 +401,8 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
     val backend by vm.engine.backend.collectAsStateWithLifecycle()
     val engineStatus by vm.engine.status.collectAsStateWithLifecycle()
     val progress by vm.modelStore.downloadProgress.collectAsStateWithLifecycle()
+    val importProgress by vm.modelStore.importProgress.collectAsStateWithLifecycle()
+    val notice by vm.notice.collectAsStateWithLifecycle()
     var temperature by remember { mutableFloatStateOf(vm.engine.temperature) }
     var topK by remember { mutableFloatStateOf(vm.engine.topK.toFloat()) }
 
@@ -422,12 +424,20 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
             Text("Downloading… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
         }
+        importProgress?.let {
+            LinearProgressIndicator(progress = { it }, color = Amber,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+            Text("Importing model… ${(it * 100).toInt()}% — copying gigabytes, keep the app open.",
+                color = Muted, fontSize = 13.sp)
+        }
+        notice?.let { Text(it, color = Amber, fontSize = 13.sp) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.downloadModel() }, enabled = online) {
                 Text(if (online) "Download E2B (2.58 GB)" else "Download (offline — blocked)")
             }
-            Button(onClick = { importLauncher.launch(arrayOf("*/*")) }) {
-                Text("Import .litertlm")
+            Button(onClick = { importLauncher.launch(arrayOf("*/*")) },
+                enabled = importProgress == null) {
+                Text(if (importProgress == null) "Import .litertlm" else "Importing…")
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

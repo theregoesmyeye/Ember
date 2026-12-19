@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

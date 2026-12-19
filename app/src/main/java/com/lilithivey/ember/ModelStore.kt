@@ -36,6 +36,11 @@ class ModelStore(private val context: Context) {
     private val _downloadProgress = MutableStateFlow<Float?>(null)
     val downloadProgress: StateFlow<Float?> = _downloadProgress.asStateFlow()
 
+    // Import copies gigabytes. Silent copying looks exactly like a dead
+    // button, which is how v1.2 got reported broken while working.
+    private val _importProgress = MutableStateFlow<Float?>(null)
+    val importProgress: StateFlow<Float?> = _importProgress.asStateFlow()
+
     var useImported: Boolean
         get() = prefs.getBoolean("use_imported", false)
         set(v) = prefs.edit().putBoolean("use_imported", v).apply()
@@ -92,14 +97,32 @@ class ModelStore(private val context: Context) {
     suspend fun importModel(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val tmp = File(context.filesDir, "$IMPORTED_FILE_NAME.tmp")
+            if (tmp.exists()) tmp.delete()
+            // Ask the picker how big this thing is so progress is real.
+            var total = 0L
+            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) total = c.getLong(idx)
+            }
+            _importProgress.value = 0f
             context.contentResolver.openInputStream(uri)?.use { input ->
-                tmp.outputStream().use { input.copyTo(it, 256 * 1024) }
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(1024 * 1024)
+                    var done = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (total > 0) _importProgress.value = done.toFloat() / total
+                    }
+                }
             } ?: error("Could not open picked file")
             // Under 50 MB is not a language model, it's a screensaver.
             check(tmp.length() > 50_000_000) { "File too small to be a model (${tmp.length()} bytes)" }
             if (importedFile.exists()) importedFile.delete()
             check(tmp.renameTo(importedFile)) { "Could not finalize import" }
             importedFile
-        }
+        }.also { _importProgress.value = null }
     }
 }
