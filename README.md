@@ -12,6 +12,12 @@ When there's no internet, Ember knows it, says so, and turns off the parts that 
 - Online, when online: web search, page fetch, weather. Gated, labeled, and honest about it
 - Editable persona/memory files, because your assistant should remember what *you* told it, not what a server farm inferred
 
+## Screenshots
+
+![Ember building dinner-choice buttons mid-reply](docs/screenshots/dinner-buttons.png)
+
+*Asked for dinner ideas, got an interface. The buttons are real, the indecision is yours.*
+
 ## What it doesn't do
 
 - Phone home
