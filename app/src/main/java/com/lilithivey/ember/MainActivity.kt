@@ -95,10 +95,14 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
             title = { Text("Update available") },
             text = {
                 Column {
+                    // Run numbers are not versions. v18 next to v1.8
+                    // reads like a typo having a stroke, so the run
+                    // gets a # and stays in the cheap seats.
                     Text(
-                        "Ember ${ui.release.tag} is out " +
+                        "A newer Ember build is out " +
                             "(${"%.1f".format(ui.release.apkSize / 1e6)} MB). " +
-                            "You're on v${BuildConfig.VERSION_NAME}.",
+                            "You're on v${BuildConfig.VERSION_NAME}." +
+                            (ui.release.run?.let { " (release #$it)" } ?: ""),
                         color = Bone, fontSize = 14.sp
                     )
                     if (ui.downloading) {
@@ -595,7 +599,7 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
         val updateStatus by vm.updateStatus.collectAsStateWithLifecycle()
         Text(
             "Ember v${BuildConfig.VERSION_NAME}" +
-                if (BuildConfig.BUILD_RUN > 0) " (release v${BuildConfig.BUILD_RUN})" else " (local build)",
+                if (BuildConfig.BUILD_RUN > 0) " (release #${BuildConfig.BUILD_RUN})" else " (local build)",
             color = Muted, fontSize = 13.sp
         )
         updateStatus?.let { Text(it, color = Muted, fontSize = 13.sp) }

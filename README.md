@@ -48,6 +48,7 @@ Play Protect may call Ember "potentially harmful." Translation: sideloaded, debu
 
 Newest first. The changelog is honest; the version numbers are aspirational.
 
+- **v1.8.1** — Updater learned manners: release #18 is not version 18, and now it says so.
 - **v1.8** — Self-updater via GitHub Releases. Ember now nags you herself, no store required. Public repo, README with opinions, MIT license.
 - **v1.7.1** — Killed the placeholder leak. She no longer narrates her own plumbing.
 - **v1.7** — Performance + bug squash from a full audit: prompt diet, tool JSON actually parses, engine races, download corruption guards, reminders survive reboot, release build 62.7→22.8 MB.

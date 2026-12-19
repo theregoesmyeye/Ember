@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 10
-        versionName = "1.8"
+        versionCode = 11
+        versionName = "1.8.1"
         // CI embeds its run number so the updater can tell which
         // release this build IS. Tags are v<run number>, versionCode
         // is a different counter, and comparing them directly would

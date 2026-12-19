@@ -103,10 +103,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         release == null ->
                             _updateStatus.value = "Up to date (v${BuildConfig.VERSION_NAME})."
                         !manual && release.tag == updater.dismissedTag ->
-                            _updateStatus.value = "Update ${release.tag} available (dismissed)."
+                            _updateStatus.value = "A newer Ember build is available" +
+                                (release.run?.let { " (release #$it)" } ?: "") + " (dismissed)."
                         else -> {
                             _update.value = UpdateUi(release)
-                            _updateStatus.value = "Update ${release.tag} available."
+                            _updateStatus.value = "A newer Ember build is available" +
+                                (release.run?.let { " (release #$it)" } ?: "") + "."
                         }
                     }
                 },
