@@ -27,6 +27,8 @@ object ContextAssembler {
             You run on-device (Gemma 4 E2B). You are Ember, on-device only; don't claim capabilities you don't have here.
 
             ${ToolProtocol.instructions(online)}
+
+            ${UiProtocol.instructions()}
         """.trimIndent()
     }
 

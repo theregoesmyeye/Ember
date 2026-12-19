@@ -217,10 +217,10 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             }
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            items(messages) { msg -> MessageBubble(msg) }
+            items(messages) { msg -> MessageBubble(msg, vm) }
             items(toolCards) { card -> ToolCardView(card) }
             if (streaming.isNotEmpty()) {
-                item { MessageBubble(Message("assistant", streaming)) }
+                item { MessageBubble(Message("assistant", streaming), vm) }
             }
             if (busy && streaming.isEmpty()) {
                 item {
@@ -255,7 +255,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
 }
 
 @Composable
-fun MessageBubble(msg: Message) {
+fun MessageBubble(msg: Message, vm: ChatViewModel) {
     val isUser = msg.role == "user"
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -272,7 +272,20 @@ fun MessageBubble(msg: Message) {
                 Text(if (isUser) "Amy" else "Ember",
                     color = if (isUser) Amber else Blood,
                     fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Text(msg.text, color = Bone, fontSize = 15.sp)
+                if (isUser) {
+                    Text(msg.text, color = Bone, fontSize = 15.sp)
+                } else {
+                    // Generative UI: text segments render as text, ui
+                    // blocks render as actual components. Buttons talk back.
+                    UiProtocol.segments(msg.text).forEach { seg ->
+                        when (seg) {
+                            is UiProtocol.Segment.Text ->
+                                Text(seg.text, color = Bone, fontSize = 15.sp)
+                            is UiProtocol.Segment.Ui ->
+                                seg.components.forEach { GeneratedComponent(it, vm) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -470,5 +483,100 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             else "Offline. Online functions are blocked in the UI, in the tool layer, and the model is told not to pretend otherwise.",
             color = Muted, fontSize = 13.sp
         )
+    }
+}
+
+/** Renders one model-authored component. Unknown types render as nothing;
+ *  E2B inventing component types is a when, not an if. */
+@Composable
+fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
+    fun send(template: String, value: String = "") {
+        if (template.isBlank()) return
+        vm.send(template.replace("{value}", value))
+    }
+    Spacer(Modifier.height(6.dp))
+    when (c.optString("type")) {
+        "card" -> Card(
+            colors = CardDefaults.cardColors(containerColor = Panel2),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                c.optString("title").takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = Amber, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                c.optString("body").takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = Bone, fontSize = 14.sp)
+                }
+            }
+        }
+        "text" -> Text(c.optString("body"), color = Bone, fontSize = 15.sp)
+        "divider" -> HorizontalDivider(color = Panel2)
+        "button" -> Button(
+            onClick = {
+                val tool = c.optString("tool")
+                if (tool.isNotBlank()) vm.runTool(tool, c.optJSONObject("args") ?: JSONObject())
+                else send(c.optString("send", c.optString("label")))
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Charcoal),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(c.optString("label", "Button")) }
+        "slider" -> {
+            var v by remember { mutableFloatStateOf(c.optDouble("value", 50.0).toFloat()) }
+            val min = c.optDouble("min", 0.0).toFloat()
+            val max = c.optDouble("max", 100.0).toFloat()
+            Text("${c.optString("label", "Slider")}: ${v.toInt()}",
+                color = Muted, fontSize = 13.sp)
+            Slider(value = v, onValueChange = { v = it }, valueRange = min..max,
+                onValueChangeFinished = { send(c.optString("send"), v.toInt().toString()) },
+                colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber))
+        }
+        "toggle" -> {
+            var on by remember { mutableStateOf(c.optBoolean("value", false)) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(c.optString("label", "Toggle"), color = Bone,
+                    fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Switch(checked = on, onCheckedChange = {
+                    on = it; send(c.optString("send"), it.toString())
+                }, colors = SwitchDefaults.colors(checkedThumbColor = Charcoal,
+                    checkedTrackColor = Amber))
+            }
+        }
+        "input" -> {
+            var v by remember { mutableStateOf("") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(value = v, onValueChange = { v = it },
+                    label = { Text(c.optString("label", "Input")) },
+                    placeholder = { Text(c.optString("placeholder")) },
+                    modifier = Modifier.weight(1f), singleLine = true)
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = { send(c.optString("send"), v) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Amber, contentColor = Charcoal)
+                ) { Text("Send") }
+            }
+        }
+        "list" -> {
+            val items = c.optJSONArray("items")
+            if (items != null) for (i in 0 until items.length()) {
+                Text("• ${items.optString(i)}", color = Bone, fontSize = 14.sp)
+            }
+        }
+        "chips" -> {
+            val items = c.optJSONArray("items")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (items != null) for (i in 0 until items.length()) {
+                    val label = items.optString(i)
+                    AssistChip(onClick = { send(c.optString("send", "{value}"), label) },
+                        label = { Text(label) })
+                }
+            }
+        }
+        "progress" -> {
+            Text(c.optString("label", "Progress"), color = Muted, fontSize = 13.sp)
+            LinearProgressIndicator(
+                progress = { c.optDouble("value", 0.0).toFloat().coerceIn(0f, 1f) },
+                color = Amber, modifier = Modifier.fillMaxWidth())
+        }
     }
 }
