@@ -42,6 +42,23 @@ Grab the APK from Releases. Install it. Import or download the model. That's the
 
 Updates: Ember checks GitHub Releases and offers the new APK when one exists. You tap, it installs over the top. No store, no account, no 47-step ritual.
 
+Play Protect may call Ember "potentially harmful." Translation: sideloaded, debug-signed, and allowed to install its own updates. Unvetted, not infected. **More details → Install anyway.**
+
+## Updates
+
+Newest first. The changelog is honest; the version numbers are aspirational.
+
+- **v1.8** — Self-updater via GitHub Releases. Ember now nags you herself, no store required. Public repo, README with opinions, MIT license.
+- **v1.7.1** — Killed the placeholder leak. She no longer narrates her own plumbing.
+- **v1.7** — Performance + bug squash from a full audit: prompt diet, tool JSON actually parses, engine races, download corruption guards, reminders survive reboot, release build 62.7→22.8 MB.
+- **v1.6** — Streaming curtain: raw ui/tool JSON no longer shown being born.
+- **v1.5** — Generative UI: buttons, sliders, cards mid-reply.
+- **v1.4** — Keyboard/drawer fixes, tool parser learned function-call syntax.
+- **v1.3** — Import progress bar, because copying 2.9 GB silently looks like doing nothing.
+- **v1.2** — Calculator grew up, engine backend honesty.
+- **v1.1** — Kotlin 2.4 so LiteRT-LM would speak to us.
+- **v1.0** — Born: offline Gemma chat, tools, persona files, offline gating.
+
 ## Requirements
 
 - Android phone, arm64, enough free space for a small language model and your dignity
