@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ember flame, vector edition. The chosen artwork is a raster;
+     binaries cannot ride the text push, so this is its honest
+     vector twin: amber flame, red heart, charcoal room. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#E8A33D"
+        android:pathData="M54,20 C58,33 74,43 74,61 C74,75 65,85 54,85 C43,85 34,75 34,61 C34,50 41,43 43,33 C47,39 50,42 52,43 C51,35 51,27 54,20 Z" />
+    <path
+        android:fillColor="#C93B22"
+        android:pathData="M54,48 C58,55 65,59 65,67 C65,76 60,82 54,82 C48,82 43,76 43,67 C43,60 48,55 50,50 C52,53 53,54 54,55 C53,52 53,50 54,48 Z" />
+</vector>

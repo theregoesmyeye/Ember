@@ -22,12 +22,72 @@ data class ToolCard(
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val connectivity = Connectivity(app)
-    val persona = PersonaStore(app)
+    val profile = ProfileStore(app)
+    val persona = PersonaStore(app, profile)
     val workspace = WorkspaceStore(app)
     val modelStore = ModelStore(app)
     val engine = LlmEngine(app)
     private val chatStore = ChatStore(app)
-    private val tools = Tools(app, workspace, persona, connectivity)
+    private val tools = Tools(app, workspace, persona, connectivity, profile)
+
+    // Onboarding gate. Fresh installs see setup; existing installs
+    // were migrated in PersonaStore and never see it uninvited.
+    private val _showOnboarding = MutableStateFlow(!profile.onboarded)
+    val showOnboarding: StateFlow<Boolean> = _showOnboarding.asStateFlow()
+    private val _userName = MutableStateFlow(profile.displayName)
+    val userName: StateFlow<String> = _userName.asStateFlow()
+
+    fun runSetupAgain() { _showOnboarding.value = true }
+
+    /** Skip = keep whatever persona files exist, mark setup done.
+     *  Skipping must never punish anyone with a blank assistant. */
+    fun skipOnboarding() {
+        profile.onboarded = true
+        _showOnboarding.value = false
+    }
+
+    fun finishOnboarding(name: String, vibe: String, vibeCustom: String, city: String) {
+        viewModelScope.launch {
+            val cleanName = name.trim()
+            val cleanCity = city.trim()
+            // Geocode once, store coords. Offline or unknown city just
+            // stores the text; the weather tool geocodes on demand.
+            var label = ""; var lat: Double? = null; var lon: Double? = null
+            if (cleanCity.isNotBlank() && connectivity.currentlyOnline()) {
+                runCatching { tools.geocode(cleanCity) }.getOrNull()?.let {
+                    label = it.first; lat = it.second; lon = it.third
+                }
+            }
+            withContext(Dispatchers.IO) {
+                val vibeText = VibePresets.textFor(vibe, vibeCustom)
+                val soul = "# Soul\nYou are Ember, ${if (cleanName.isBlank()) "a" else "$cleanName's"} " +
+                    "personal assistant running on-device via Gemma 4 E2B. $vibeText " +
+                    "Be genuinely helpful, not performatively helpful. " +
+                    "Short answers unless asked for more.\n"
+                val user = buildString {
+                    append("# User\n")
+                    if (cleanName.isBlank()) append("Name: not set.\n")
+                    else append("Name: $cleanName. Call them $cleanName.\n")
+                    append("Timezone: ${java.util.TimeZone.getDefault().id}.\n")
+                    if (cleanCity.isNotBlank())
+                        append("Weather location: ${label.ifBlank { cleanCity }}.\n")
+                }
+                persona.writeFromOnboarding(soul, user)
+            }
+            profile.userName = cleanName
+            profile.vibe = vibe
+            profile.vibeCustom = vibeCustom
+            profile.weatherCity = cleanCity
+            profile.weatherLabel = label
+            profile.weatherLat = lat
+            profile.weatherLon = lon
+            profile.onboarded = true
+            _userName.value = profile.displayName
+            _showOnboarding.value = false
+            _notice.value = if (cleanName.isBlank()) "Setup done. Ember is yours now."
+                else "Setup done, $cleanName. Ember is yours now."
+        }
+    }
 
     // Loaded on IO, not in init on the main thread parsing every chat
     // ever written while the first frame waits. (P5)
@@ -57,7 +117,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
     // Self-updater state. Dialog shows when _update is non-null;
-    // nothing downloads or installs without Amy tapping Install.
+    // nothing downloads or installs without the user tapping Install.
     val updater = Updater(app)
     data class UpdateUi(
         val release: Updater.Release,
@@ -90,6 +150,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkForUpdates(manual: Boolean) {
+        // F-Droid build: no self-updater, the store does that job.
+        if (!BuildConfig.SELF_UPDATE) {
+            if (manual) _updateStatus.value = "Updates come from F-Droid in this build."
+            return
+        }
         if (_updateChecking.value) return
         if (!connectivity.currentlyOnline()) {
             if (manual) _updateStatus.value = "Offline — update check is an online function and it's blocked."
@@ -128,6 +193,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun installUpdate() {
+        if (!BuildConfig.SELF_UPDATE) return
         val ui = _update.value ?: return
         if (ui.downloading) return
         if (!connectivity.currentlyOnline() && ui.downloaded == null) {
@@ -158,7 +224,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } else {
                 // Downloaded and verified; now Android wants its toggle.
-                // Send Amy there, keep the file, Install tap resumes.
+                    // Send the user there, keep the file, Install tap resumes.
                 _update.value = _update.value?.copy(
                     error = "Allow installs from Ember, then tap Install again.")
                 runCatching { updater.openInstallPermissionSettings() }
@@ -356,7 +422,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val system = withContext(Dispatchers.IO) {
                     ContextAssembler.systemPrompt(persona, online)
                 }
-                var prompt = ContextAssembler.userPrompt(history, text)
+                var prompt = ContextAssembler.userPrompt(history, text, profile.displayName)
                 var finalText = ""
                 val toolResults = StringBuilder()
                 // Tool loop: max 3 tool rounds + one final answer round.
@@ -395,7 +461,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     toolResults.append("${result.name}: ${result.output.take(400)}\n")
                     prompt = "Tool ${result.name} result:\n${result.output.take(1500)}\n\n" +
                         "Earlier tool results:\n$toolResults\n" +
-                        "Now answer Amy's message using this. Original message: $text"
+                        "Now answer the user's message using this. Original message: $text"
                     finalText = ""
                 }
                 if (finalText.isBlank()) {

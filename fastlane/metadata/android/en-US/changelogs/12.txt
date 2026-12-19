@@ -1,0 +1,1 @@
+Ember is no longer hardcoded to one specific human. First-run onboarding for your name, Ember's vibe, weather city, and model - skippable, re-runnable from Settings. Generic defaults, flame app icon, F-Droid preparation. Existing installs keep their persona untouched.

@@ -1,0 +1,1 @@
+Updater learned manners: release #18 is not version 18, and now it says so. F-Droid build preparation: self-updater can be compiled out, store metadata added.

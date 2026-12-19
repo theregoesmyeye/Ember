@@ -58,7 +58,7 @@ class LlmEngine(private val context: Context) {
         prefs.getString("gpu_disabled_fingerprint", null) == Build.FINGERPRINT
 
     /** Suspend + locked: v1.6 closed the engine from the main thread,
-     *  mid-generation if Amy tapped at the wrong moment. Rude. */
+     *  mid-generation if the user tapped at the wrong moment. Rude. */
     suspend fun retestGpu() = mutex.withLock {
         prefs.edit().remove("gpu_disabled_fingerprint").apply()
         withContext(Dispatchers.IO) { closeLocked() }

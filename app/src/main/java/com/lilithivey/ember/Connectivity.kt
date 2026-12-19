@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * The whole point of this app, in one class: know whether we're online,
  * say so loudly, and never let an online tool pretend otherwise.
- * Callback-driven, no polling — Amy's battery has suffered enough.
+ * Callback-driven, no polling — the user's battery has suffered enough.
  */
 class Connectivity(context: Context) {
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

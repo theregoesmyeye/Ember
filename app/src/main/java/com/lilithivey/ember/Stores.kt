@@ -60,20 +60,75 @@ class ChatStore(context: Context) {
 }
 
 /**
+ * Who the user is, as far as Ember is allowed to know: name, vibe,
+ * weather city. Set by onboarding, editable by re-running it. Before
+ * v1.9 all of this was hardcoded to one specific human, which was
+ * charming for her and baffling for everyone else on Earth.
+ */
+class ProfileStore(context: Context) {
+    private val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+
+    var onboarded: Boolean
+        get() = prefs.getBoolean("onboarded", false)
+        set(v) = prefs.edit().putBoolean("onboarded", v).apply()
+    var userName: String
+        get() = prefs.getString("user_name", "") ?: ""
+        set(v) = prefs.edit().putString("user_name", v.trim()).apply()
+    var vibe: String
+        get() = prefs.getString("vibe", "") ?: ""
+        set(v) = prefs.edit().putString("vibe", v).apply()
+    var vibeCustom: String
+        get() = prefs.getString("vibe_custom", "") ?: ""
+        set(v) = prefs.edit().putString("vibe_custom", v.trim()).apply()
+    var weatherCity: String
+        get() = prefs.getString("weather_city", "") ?: ""
+        set(v) = prefs.edit().putString("weather_city", v.trim()).apply()
+    var weatherLabel: String
+        get() = prefs.getString("weather_label", "") ?: ""
+        set(v) = prefs.edit().putString("weather_label", v).apply()
+    var weatherLat: Double?
+        get() = prefs.getString("weather_lat", null)?.toDoubleOrNull()
+        set(v) = prefs.edit().putString("weather_lat", v?.toString()).apply()
+    var weatherLon: Double?
+        get() = prefs.getString("weather_lon", null)?.toDoubleOrNull()
+        set(v) = prefs.edit().putString("weather_lon", v?.toString()).apply()
+
+    /** Label for prompts and chat bubbles. Blank name = "User", not a
+     *  stranger's name borrowed from the developer's life. */
+    val displayName: String get() = userName.ifBlank { "User" }
+
+    /** Pre-v1.9 installs already have persona files and a human attached
+     *  to them. Mark setup done, keep their name, keep the weather city
+     *  the old build hardcoded for them. Touch nothing else. */
+    fun migrateExistingInstall(nameFromPersona: String) {
+        if (onboarded) return
+        if (userName.isBlank()) userName = nameFromPersona
+        if (weatherCity.isBlank()) weatherCity = "High Point"
+        onboarded = true
+    }
+}
+
+/**
  * Persona + memory as editable markdown, Ember-style. The model reads these
  * every turn, which is either charming or a context-window crime depending
- * on how long Amy makes them. We cap what gets injected; see ContextAssembler.
+ * on how long the user makes them. We cap what gets injected; see
+ * ContextAssembler. Defaults are generic on purpose: onboarding writes
+ * the personal version, nobody inherits the developer's identity.
  */
-class PersonaStore(context: Context) {
+class PersonaStore(context: Context, private val profile: ProfileStore) {
     private val dir = File(context.filesDir, "persona").apply { mkdirs() }
 
     private val defaults = mapOf(
-        "SOUL.md" to "# Soul\nYou are Ember, Amy's personal assistant, running fully offline on her phone via Gemma 4 E2B. Be genuinely helpful, not performatively helpful. Direct, warm, casual. Short answers unless asked for more. No blue. Ever.\n",
-        "USER.md" to "# User\nName: Amy Jarvis. Call her Amy. Timezone: America/New_York. Hates the color blue in designs. Zero subscriptions. Prefers brief narration while work happens.\n",
+        "SOUL.md" to "# Soul\nYou are Ember, a personal assistant running on-device via Gemma 4 E2B. Be genuinely helpful, not performatively helpful. Direct, warm, casual. Short answers unless asked for more.\n",
+        "USER.md" to "# User\nName: not set yet. Timezone: ${java.util.TimeZone.getDefault().id}. (Run setup in Settings to make this yours.)\n",
         "MEMORY.md" to "# Memory\n- (add durable facts here; the assistant can search this file)\n"
     )
 
     init {
+        // Existed before we seed defaults = an existing install with a
+        // persona already. That human keeps their files and skips
+        // onboarding; fresh installs get generic defaults + setup.
+        val hadPersona = File(dir, "SOUL.md").exists() || File(dir, "USER.md").exists()
         defaults.forEach { (name, text) ->
             val f = File(dir, name)
             if (!f.exists()) f.writeText(text)
@@ -95,6 +150,23 @@ class PersonaStore(context: Context) {
             }
             runCatching { flag.writeText("done") }
         }
+        if (hadPersona && !profile.onboarded) {
+            val userText = runCatching { File(dir, "USER.md").readText() }.getOrDefault("")
+            val name = Regex("Call (?:her|him|them) ([A-Za-z][A-Za-z' -]*)")
+                .find(userText)?.groupValues?.get(1)?.trim()
+                ?: Regex("Name:\\s*([A-Za-z][A-Za-z' -]*)")
+                    .find(userText)?.groupValues?.get(1)?.trim()?.substringBefore(" ")
+                ?: ""
+            profile.migrateExistingInstall(name)
+        }
+    }
+
+    /** Onboarding writes SOUL/USER from the user's own answers.
+     *  MEMORY.md is never touched here; re-running setup is not a
+     *  lobotomy. */
+    fun writeFromOnboarding(soul: String, user: String) {
+        write("SOUL.md", soul)
+        write("USER.md", user)
     }
 
     fun names(): List<String> = defaults.keys.toList()
@@ -110,7 +182,7 @@ class PersonaStore(context: Context) {
     }
 }
 
-/** Notes + workspace files, plain text on disk where Amy can see them. */
+/** Notes + workspace files, plain text on disk where the user can see them. */
 class WorkspaceStore(context: Context) {
     val dir: File = File(context.filesDir, "workspace").apply { mkdirs() }
     private val notesDir = File(dir, "notes").apply { mkdirs() }

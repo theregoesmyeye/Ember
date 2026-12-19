@@ -78,6 +78,13 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
         ActivityResultContracts.RequestPermission()
     ) { }
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    val showOnboarding by vm.showOnboarding.collectAsStateWithLifecycle()
+    if (showOnboarding) {
+        // First run (or re-run from Settings). Setup owns the screen;
+        // the drawer can wait its turn like everyone else.
+        OnboardingScreen(vm, online)
+        return
+    }
     LaunchedEffect(Unit) {
         // Ask once per cold start only if not already granted. Nagging
         // with a permission dialog is still nagging.
@@ -205,7 +212,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
         ) { padding ->
             Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
                 if (!online) {
-                    // The banner Amy asked for: offline is a state, not a surprise.
+                    // Offline is a state, not a surprise. Say so, loudly.
                     Row(
                         Modifier.fillMaxWidth().background(Blood).padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -230,7 +237,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                     Screen.CHAT -> ChatScreen(vm, Modifier.weight(1f))
                     Screen.TOOLS -> ToolsScreen(vm, online, Modifier.weight(1f))
                     Screen.MEMORY -> MemoryScreen(vm, Modifier.weight(1f))
-                    Screen.SETTINGS -> SettingsScreen(vm, online, Modifier.weight(1f))
+                    Screen.SETTINGS -> SettingsScreen(vm, online, Modifier.weight(1f)) { vm.runSetupAgain() }
                 }
             }
         }
@@ -262,6 +269,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
     val allToolCards by vm.toolCards.collectAsStateWithLifecycle()
     val streamingChatId by vm.streamingChatId.collectAsStateWithLifecycle()
     val hasModel by vm.modelStore.hasModel.collectAsStateWithLifecycle()
+    val userName by vm.userName.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val messages = current?.messages ?: emptyList()
@@ -274,7 +282,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
     // Follow streaming only if already near the bottom; don't wrestle
-    // Amy's scroll position like it owes money. (P4)
+    // The user's scroll position like it owes money. (P4)
     LaunchedEffect(streaming.length) {
         if (!showStreaming) return@LaunchedEffect
         val info = listState.layoutInfo
@@ -301,10 +309,10 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             }
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            itemsIndexed(messages, key = { i, m -> "m$i-${m.ts}" }) { _, msg -> MessageBubble(msg, vm) }
+            itemsIndexed(messages, key = { i, m -> "m$i-${m.ts}" }) { _, msg -> MessageBubble(msg, vm, userName) }
             itemsIndexed(toolCards, key = { i, c -> "t$i-${c.name}" }) { _, card -> ToolCardView(card) }
             if (showStreaming) {
-                item { MessageBubble(Message("assistant", streaming), vm, isStreaming = true) }
+                item { MessageBubble(Message("assistant", streaming), vm, userName, isStreaming = true) }
             }
             if (busy && streamingChatId == current?.id && !showStreaming) {
                 item {
@@ -339,7 +347,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
 }
 
 @Composable
-fun MessageBubble(msg: Message, vm: ChatViewModel, isStreaming: Boolean = false) {
+fun MessageBubble(msg: Message, vm: ChatViewModel, userName: String = "User", isStreaming: Boolean = false) {
     val isUser = msg.role == "user"
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -353,7 +361,7 @@ fun MessageBubble(msg: Message, vm: ChatViewModel, isStreaming: Boolean = false)
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
             Column(Modifier.padding(12.dp)) {
-                Text(if (isUser) "Amy" else "Ember",
+                Text(if (isUser) userName else "Ember",
                     color = if (isUser) Amber else Blood,
                     fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 if (isUser) {
@@ -408,12 +416,12 @@ fun ToolCardView(card: ToolCard) {
 fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
     val toolCards by vm.toolCards.collectAsStateWithLifecycle()
     var query by remember { mutableStateOf("") }
-    var city by remember { mutableStateOf("High Point") }
+    var city by remember { mutableStateOf(vm.profile.weatherCity) }
     var url by remember { mutableStateOf("") }
 
     Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
         Text("Offline tools", color = Amber, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        Text("Always available, tent or no tent.", color = Muted, fontSize = 13.sp)
+        Text("Always available, internet or no internet.", color = Muted, fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.runTool("device_info", JSONObject()) }) { Text("Device info") }
@@ -446,7 +454,7 @@ fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             enabled = online && url.isNotBlank()
         ) { Text(if (online) "Fetch" else "Fetch (offline — blocked)") }
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(city, { city = it }, label = { Text("Weather city") },
+        OutlinedTextField(city, { city = it }, label = { Text("Weather city") }, placeholder = { Text("Set one in setup") },
             modifier = Modifier.fillMaxWidth(), enabled = online)
         Button(
             onClick = { vm.runTool("weather", JSONObject().put("city", city)) },
@@ -517,7 +525,7 @@ fun MemoryScreen(vm: ChatViewModel, modifier: Modifier) {
 }
 
 @Composable
-fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
+fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier, onRunSetup: () -> Unit = {}) {
     val backend by vm.engine.backend.collectAsStateWithLifecycle()
     val engineStatus by vm.engine.status.collectAsStateWithLifecycle()
     val progress by vm.modelStore.downloadProgress.collectAsStateWithLifecycle()
@@ -536,6 +544,15 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
     Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
         Text("Settings", color = Amber, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Spacer(Modifier.height(12.dp))
+
+        Text("Profile", color = Amber, fontWeight = FontWeight.Bold)
+        Text(
+            "Name: ${vm.profile.userName.ifBlank { "not set" }} · " +
+                "Weather: ${vm.profile.weatherLabel.ifBlank { vm.profile.weatherCity }.ifBlank { "not set" }}",
+            color = Muted, fontSize = 13.sp
+        )
+        Button(onClick = onRunSetup) { Text("Run setup again") }
+        Spacer(Modifier.height(20.dp))
 
         Text("Model", color = Amber, fontWeight = FontWeight.Bold)
         Text(statusLine, color = Muted, fontSize = 13.sp)
@@ -603,7 +620,11 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             color = Muted, fontSize = 13.sp
         )
         updateStatus?.let { Text(it, color = Muted, fontSize = 13.sp) }
-        Button(
+        if (!BuildConfig.SELF_UPDATE) {
+            // F-Droid build. The store updates her; she keeps quiet.
+            Text("Updates come from F-Droid in this build.", color = Muted, fontSize = 13.sp)
+        }
+        if (BuildConfig.SELF_UPDATE) Button(
             onClick = { vm.checkForUpdates(manual = true) },
             enabled = online && !updateChecking
         ) {

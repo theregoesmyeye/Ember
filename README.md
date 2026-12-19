@@ -10,6 +10,7 @@ When there's no internet, Ember knows it, says so, and turns off the parts that 
 - Builds its own interface mid-reply — buttons, sliders, cards — because plain text is for tax forms
 - Tools: notes, memory, reminders, files, calculator, device info
 - Online, when online: web search, page fetch, weather. Gated, labeled, and honest about it
+- First-run onboarding: your name, Ember's vibe, your weather city, the model. Skippable, re-runnable from Settings
 - Editable persona/memory files, because your assistant should remember what *you* told it, not what a server farm inferred
 
 ## Screenshots
@@ -48,6 +49,7 @@ Play Protect may call Ember "potentially harmful." Translation: sideloaded, debu
 
 Newest first. The changelog is honest; the version numbers are aspirational.
 
+- **v1.9** — Ember is no longer hardcoded to one specific human. Onboarding for name/vibe/weather city/model, generic defaults, flame icon, F-Droid prep in the repo. Existing installs keep their persona; nobody gets wiped.
 - **v1.8.1** — Updater learned manners: release #18 is not version 18, and now it says so.
 - **v1.8** — Self-updater via GitHub Releases. Ember now nags you herself, no store required. Public repo, README with opinions, MIT license.
 - **v1.7.1** — Killed the placeholder leak. She no longer narrates her own plumbing.
@@ -68,6 +70,10 @@ Newest first. The changelog is honest; the version numbers are aspirational.
 ## Colors
 
 Charcoal, amber, red. No blue. Blue had its chance.
+
+## F-Droid
+
+Prepared, not yet submitted. Store metadata lives in `fastlane/`, the draft fdroiddata recipe in `fdroid/`, and the honest blocker list in [FDROID.md](FDROID.md). The F-Droid build compiles the self-updater out (`-Pfdroid=true`) because F-Droid updates its own apps, as is right and proper. The Gemma model is declared as a non-free asset up front: the app is MIT, Google's weights are Google's.
 
 ## Credit where it's due
 

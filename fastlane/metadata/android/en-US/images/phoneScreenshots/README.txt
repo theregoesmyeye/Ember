@@ -1,0 +1,1 @@
+Screenshots go here as 1.png, 2.png, ... (binary files, uploaded by Amy via the GitHub web UI - the text push tool cannot carry them). Source shot ready at docs/screenshots/dinner-buttons.png in this repo; copy it here as 1.png.

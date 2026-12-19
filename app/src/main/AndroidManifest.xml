@@ -4,14 +4,17 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Self-updater: hand a downloaded APK to Android's installer.
-         The user still taps through the system dialog. -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Self-updater permission, GitHub build only. The placeholder
+         swaps it out in F-Droid builds (-Pfdroid=true), where the
+         store handles updates and this permission is not welcome. -->
+    <uses-permission android:name="${installPackagesPermission}" />
 
     <application
         android:name=".EmberApp"
         android:allowBackup="false"
         android:label="Ember"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Ember"
         android:dataExtractionRules="@xml/data_extraction_rules"

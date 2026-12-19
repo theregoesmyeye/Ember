@@ -1,0 +1,19 @@
+Ember is a personal assistant that runs on your phone. Actually on your phone. The language model lives there, thinks there, and answers there. No cloud, no account, no subscription, no privacy policy written by lawyers who value your data.
+
+When there is no internet, Ember knows it, says so, and turns off the parts that need it instead of spinning forever and lying to you.
+
+What it does:
+* Chats with an on-device Gemma model (.litertlm), streamed like a real conversation
+* Builds its own interface mid-reply - buttons, sliders, cards - because plain text is for tax forms
+* Tools: notes, memory, reminders, files, calculator, device info
+* Online, when online: web search, page fetch, weather. Gated, labeled, and honest about it
+* First-run onboarding for your name, Ember's vibe, and your weather city - skippable, re-runnable
+* Editable persona and memory files, because your assistant should remember what you told it
+
+Honest fine print:
+* The model is about 2.9 GB. Download it once (or import a .litertlm file you already have), then it is yours and works offline
+* The model weights are Google's Gemma, under Google's Gemma terms - not part of this app and not MIT like the app code. Ember also accepts other compatible .litertlm models you supply
+* Online tools talk to DuckDuckGo (search) and Open-Meteo (weather) only when you are online and ask. Nothing phones home on its own
+* arm64 phone required. Patience for exactly one model download required
+
+Charcoal, amber, red. No blue. Blue had its chance.

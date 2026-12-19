@@ -35,7 +35,7 @@ object ContextAssembler {
     private val blockRegex = Regex("```(ui|tool)(.*?)```", RegexOption.DOT_MATCHES_ALL)
 
     /** Raw ui/tool JSON in history teaches E2B to re-emit the whole
-     *  interface after Amy already answered it (Dec 19 chicken incident).
+     *  interface after the user already answered it (the chicken incident).
      *  Replace with a short placeholder carrying title/labels only. */
     private fun stripBlocks(text: String): String {
         val cut = listOf("```ui", "```tool").map { text.indexOf(it) }.filter { it >= 0 }.minOrNull()
@@ -66,15 +66,18 @@ object ContextAssembler {
     /** History folded into the user turn; last 8 messages, blocks stripped.
      *  [history] must NOT include the new message — v1.6 sent it twice and
      *  ended the prompt with the wrong name. Both fixed, both embarrassing. */
-    fun userPrompt(history: List<Message>, newMessage: String): String {
+    fun userPrompt(history: List<Message>, newMessage: String, userName: String = "User"): String {
+        // The label is whoever onboarding said it is. Hardcoding the
+        // developer's name here made every install cosplay as her.
+        val who = userName.ifBlank { "User" }
         val recent = history.takeLast(8)
         if (recent.isEmpty()) return newMessage
         val sb = StringBuilder("Conversation so far:\n")
         recent.forEach {
             val clean = stripBlocks(it.text).trim().take(400)
-            sb.append("${if (it.role == "user") "Amy" else "Ember"}: $clean\n")
+            sb.append("${if (it.role == "user") who else "Ember"}: $clean\n")
         }
-        // Cap history, never Amy's actual words. (N7)
-        return sb.toString().takeLast(2500) + "\nAmy: $newMessage\nEmber:"
+        // Cap history, never the user's actual words. (N7)
+        return sb.toString().takeLast(2500) + "\n$who: $newMessage\nEmber:"
     }
 }

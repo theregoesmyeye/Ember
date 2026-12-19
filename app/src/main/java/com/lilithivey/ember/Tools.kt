@@ -38,7 +38,7 @@ object ToolProtocol {
         ```
         One per reply; result comes back, then answer. NEVER claim you searched/checked/did anything before the tool result exists. No result = not done.
         Offline: note_add(title,body) note_list() memory_search(query) memory_add(text) reminder_set(text,minutes_from_now) file_list() file_read(path) device_info() calculate(expression) datetime().
-        Online: web_search(query) web_fetch(url) weather(city).
+        Online: web_search(query) web_fetch(url) weather(city). weather with no city uses the user's saved location.
         CONNECTIVITY: ${if (online) "ONLINE, online tools work." else "OFFLINE. Online tools are BLOCKED and will fail. Say so plainly, offer local alternatives. Never claim to browse."}
     """.trimIndent()
 
@@ -104,7 +104,8 @@ class Tools(
     private val context: Context,
     private val workspace: WorkspaceStore,
     private val persona: PersonaStore,
-    private val connectivity: Connectivity
+    private val connectivity: Connectivity,
+    private val profile: ProfileStore
 ) {
     suspend fun execute(call: ToolCall): ToolResult = withContext(Dispatchers.IO) { executeIo(call) }
 
@@ -113,7 +114,7 @@ class Tools(
         if (call.name in ToolProtocol.ONLINE_TOOLS && !connectivity.currentlyOnline()) {
             return ToolResult(
                 call.name, ok = false, blockedOffline = true,
-                output = "BLOCKED: ${call.name} needs internet and the phone is offline. Tell Amy plainly; offer an offline alternative."
+                output = "BLOCKED: ${call.name} needs internet and the phone is offline. Tell the user plainly; offer an offline alternative."
             )
         }
         return runCatching {
@@ -133,7 +134,7 @@ class Tools(
                 "datetime" -> SimpleDateFormat("EEEE, MMMM d, yyyy h:mm a z", Locale.US).format(Date())
                 "web_search" -> webSearch(call.args.optString("query"))
                 "web_fetch" -> webFetch(call.args.optString("url"))
-                "weather" -> weather(call.args.optString("city", "High Point"))
+                "weather" -> weather(call.args.optString("city"))
                 else -> error("Unknown tool: ${call.name}")
             }
         }.fold(
@@ -246,7 +247,7 @@ class Tools(
 
     private suspend fun webSearch(query: String): String {
         // DuckDuckGo HTML endpoint: no key, no account, no subscription.
-        // Amy's three favorite features.
+        // No key, no account: the whole point.
         val html = httpGet("https://html.duckduckgo.com/html/?q=" + URLEncoder.encode(query, "UTF-8"))
         val results = Regex(
             """<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""",
@@ -276,16 +277,37 @@ class Tools(
         return stripTags(httpGet(url)).replace(Regex("\\s+"), " ").trim().take(6000)
     }
 
-    private suspend fun weather(city: String): String {
-        // Open-Meteo: free, no key. Geocode then forecast.
+    /** City name to coordinates via Open-Meteo geocoding. Onboarding
+     *  uses this once and stores the result; weather reuses it. */
+    suspend fun geocode(city: String): Triple<String, Double, Double>? {
+        if (city.isBlank()) return null
         val geo = JSONObject(httpGet(
             "https://geocoding-api.open-meteo.com/v1/search?name=" +
                 URLEncoder.encode(city, "UTF-8") + "&count=1"
         ))
-        val place = geo.optJSONArray("results")?.optJSONObject(0)
-            ?: return "Couldn't find '$city'."
-        val lat = place.getDouble("latitude"); val lon = place.getDouble("longitude")
-        val name = place.optString("name", city)
+        val place = geo.optJSONArray("results")?.optJSONObject(0) ?: return null
+        val label = listOf(place.optString("name"), place.optString("admin1"),
+            place.optString("country")).filter { it.isNotBlank() }.joinToString(", ")
+        return Triple(label.ifBlank { city }, place.getDouble("latitude"),
+            place.getDouble("longitude"))
+    }
+
+    private suspend fun weather(cityArg: String): String {
+        // Open-Meteo: free, no key. No hardcoded hometown: explicit
+        // city wins, then the onboarding location, then honesty.
+        val city = cityArg.trim()
+        val resolved: Triple<String, Double, Double> = when {
+            city.isNotBlank() -> geocode(city) ?: return "Couldn't find '$city'."
+            profile.weatherLat != null && profile.weatherLon != null ->
+                Triple(profile.weatherLabel.ifBlank { profile.weatherCity },
+                    profile.weatherLat!!, profile.weatherLon!!)
+            profile.weatherCity.isNotBlank() ->
+                geocode(profile.weatherCity)
+                    ?: return "Couldn't find '${profile.weatherCity}'."
+            else -> return "No weather location set. Ask the user which city, " +
+                "or tell them to set one in Settings (Run setup again)."
+        }
+        val (name, lat, lon) = resolved
         val fc = JSONObject(httpGet(
             "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
                 "&current=temperature_2m,weather_code,wind_speed_10m" +

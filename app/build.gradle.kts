@@ -3,6 +3,12 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// F-Droid build switch: -Pfdroid=true compiles the self-updater out.
+// F-Droid updates its own apps; an app sneaking updates around the
+// store gets shown the door. A product flavor would do the same job
+// while renaming every CI output path, so no.
+val fdroidBuild = (project.findProperty("fdroid") as String?)?.toBoolean() ?: false
+
 android {
     namespace = "com.lilithivey.ember"
     compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -12,13 +18,19 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 11
-        versionName = "1.8.1"
+        versionCode = 12
+        versionName = "1.9"
         // CI embeds its run number so the updater can tell which
         // release this build IS. Tags are v<run number>, versionCode
         // is a different counter, and comparing them directly would
         // "find" an update forever. Local builds get 0 and the
         // updater falls back to dates like a peasant.
+        buildConfigField("boolean", "SELF_UPDATE", (!fdroidBuild).toString())
+        // Manifest placeholder: GitHub build asks to install its own
+        // updates, F-Droid build asks for INTERNET twice and behaves.
+        manifestPlaceholders["installPackagesPermission"] =
+            if (fdroidBuild) "android.permission.INTERNET"
+            else "android.permission.REQUEST_INSTALL_PACKAGES"
         buildConfigField(
             "int", "BUILD_RUN",
             (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0).toString()
@@ -39,12 +51,17 @@ android {
     }
 
     buildTypes {
-        debug { signingConfig = signingConfigs.getByName("debugConfig") }
+        // Signing only when the keystore actually exists. CI decodes
+        // it from a secret; F-Droid's build server does not have it
+        // and signs with their own key, and a build that demands a
+        // missing file helps nobody.
+        val hasKeystore = file("${rootDir}/debug.keystore").exists()
+        debug { if (hasKeystore) signingConfig = signingConfigs.getByName("debugConfig") }
         release {
             // Signed with the SAME debug keystore as debug builds, so
             // release installs over the top. Signing continuity is the
             // whole point; change this and updates break.
-            signingConfig = signingConfigs.getByName("debugConfig")
+            if (hasKeystore) signingConfig = signingConfigs.getByName("debugConfig")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

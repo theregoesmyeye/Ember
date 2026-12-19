@@ -1,0 +1,53 @@
+# Draft fdroiddata metadata for Ember.
+# This file does nothing sitting here. It becomes real when copied to
+# metadata/com.lilithivey.ember.yml in a fork of gitlab.com/fdroid/fdroiddata
+# and sent as a merge request titled "New App: com.lilithivey.ember".
+# Fill in the commit hash of the v1.9 tag before submitting; a recipe
+# pointing at a moving branch is a recipe for rejection.
+Categories:
+  - Internet
+  - System
+License: MIT
+AuthorName: Amy Jarvis (Lilith Ivey)
+WebSite: https://github.com/theregoesmyeye/Ember
+SourceCode: https://github.com/theregoesmyeye/Ember
+IssueTracker: https://github.com/theregoesmyeye/Ember/issues
+Changelog: https://github.com/theregoesmyeye/Ember#updates
+
+# Anti-features, declared before a reviewer has to find them:
+# NonFreeAssets: the app code is MIT, but the Gemma model it downloads
+#   (only on explicit user tap, or imported by the user) is under
+#   Google's Gemma terms, which are not a free license. The app also
+#   accepts user-supplied .litertlm models.
+# NonFreeNet: optional online tools use DuckDuckGo search and
+#   Open-Meteo weather. The app does not depend on them; offline is
+#   the normal state. Declared anyway, honesty is cheaper than review
+#   rounds. Reviewers may also argue TetheredNet for the model host
+#   (Hugging Face); import-from-file is the counter-argument.
+AntiFeatures:
+  - NonFreeAssets
+  - NonFreeNet
+
+RepoType: git
+Repo: https://github.com/theregoesmyeye/Ember.git
+
+Builds:
+  - versionName: 1.9
+    versionCode: 12
+    commit: REPLACE_WITH_V1.9_TAG_COMMIT_HASH
+    subdir: app
+    gradle:
+      - yes
+    # Compiles the self-updater out and drops
+    # REQUEST_INSTALL_PACKAGES. F-Droid updates its own apps;
+    # an app that updates itself around the store is not welcome.
+    gradleprops:
+      - fdroid=true
+    # arm64 only, by design. The native LiteRT-LM libs for other
+    # ABIs were half the APK wearing a trench coat.
+    ndk: r27
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags
+CurrentVersion: 1.9
+CurrentVersionCode: 12
