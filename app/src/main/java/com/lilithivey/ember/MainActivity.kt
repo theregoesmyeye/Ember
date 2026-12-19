@@ -77,7 +77,11 @@ class MainActivity : ComponentActivity() {
                     error = Blood
                 )
             ) {
-                Surface(Modifier.fillMaxSize(), color = Charcoal) { AppRoot(sharedState.value) { sharedState.value = null } }
+                // Named arg, because a trailing lambda binds to the last
+                // parameter (vm) and Kotlin files that under comedy.
+                Surface(Modifier.fillMaxSize(), color = Charcoal) {
+                    AppRoot(sharedState.value, onSharedConsumed = { sharedState.value = null })
+                }
             }
         }
     }
