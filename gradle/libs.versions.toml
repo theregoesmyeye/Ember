@@ -21,11 +21,13 @@ kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 # Pinned, not floating: 0.18.0 carries Kotlin 2.4 metadata, which is exactly
 # what broke CI #1 under Kotlin 2.2.10. "latest.release" is how that happened.
 litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version = "0.18.0" }
+# Whisper voice-in runtime. A library, not a plugin, no matter
+# what section a previous edit filed it under; Gradle noticed.
+# Pinned to the docs-verified JitPack release; newer majors may
+# move the Kotlin API, and compile errors are cheaper than
+# runtime surprises but still not free.
+sherpa-onnx = { group = "com.github.k2-fsa.sherpa-onnx", name = "sherpa-onnx", version = "v1.13.5" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-# Whisper voice-in runtime. Pinned to the docs-verified release;
-# newer majors may move the Kotlin API, and compile errors are
-# cheaper than runtime surprises but still not free.
-sherpa-onnx = { group = "com.github.k2-fsa.sherpa-onnx", name = "sherpa-onnx", version = "v1.13.5" }
