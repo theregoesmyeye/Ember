@@ -60,4 +60,4 @@ If Ember ever makes you money, go donate to one of them. If it breaks, that's on
 
 ## License
 
-Do what you want. If it breaks, you get to keep both pieces.
+MIT — see [LICENSE](LICENSE). Do what you want. If it breaks, you get to keep both pieces.
