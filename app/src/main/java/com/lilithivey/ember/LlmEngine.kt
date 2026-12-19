@@ -24,7 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class Backend { UNLOADED, GPU, CPU }
+enum class EngineBackend { UNLOADED, GPU, CPU }
 
 /**
  * LiteRT-LM wrapper, patterns lifted from TheRealEve's ModelManager:
@@ -48,8 +48,8 @@ class LlmEngine(private val context: Context) {
         get() = prefs.getInt("top_k", 40)
         set(v) = prefs.edit().putInt("top_k", v).apply()
 
-    private val _backend = MutableStateFlow(Backend.UNLOADED)
-    val backend: StateFlow<Backend> = _backend.asStateFlow()
+    private val _backend = MutableStateFlow(EngineBackend.UNLOADED)
+    val backend: StateFlow<EngineBackend> = _backend.asStateFlow()
     private val _status = MutableStateFlow("Model not loaded")
     val status: StateFlow<String> = _status.asStateFlow()
 
@@ -78,7 +78,7 @@ class LlmEngine(private val context: Context) {
         try { engine?.close() } catch (_: Throwable) {}
         engine = null
         loadedPath = null
-        _backend.value = Backend.UNLOADED
+        _backend.value = EngineBackend.UNLOADED
     }
 
     /** Loads (or reloads) the model. Throws with a readable reason. */
@@ -92,7 +92,7 @@ class LlmEngine(private val context: Context) {
             if (tryGpu) {
                 try {
                     engine = buildEngine(modelFile, gpu = true)
-                    _backend.value = Backend.GPU
+                    _backend.value = EngineBackend.GPU
                 } catch (t: Throwable) {
                     lastError = t
                     // One GPU failure pins CPU for this build. Retest GPU
@@ -105,7 +105,7 @@ class LlmEngine(private val context: Context) {
             if (engine == null) {
                 try {
                     engine = buildEngine(modelFile, gpu = false)
-                    _backend.value = Backend.CPU
+                    _backend.value = EngineBackend.CPU
                 } catch (t: Throwable) {
                     _status.value = "Model failed to load: ${t.message}"
                     throw IllegalStateException(
@@ -149,7 +149,7 @@ class LlmEngine(private val context: Context) {
                 }
             }
         } catch (t: Throwable) {
-            if (_backend.value == Backend.GPU) {
+            if (_backend.value == EngineBackend.GPU) {
                 // Runtime GPU death: pin CPU, reload, retry once. The user
                 // sees a pause, not a crash. That's the whole trick.
                 prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()

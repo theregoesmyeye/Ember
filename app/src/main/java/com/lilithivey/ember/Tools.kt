@@ -102,11 +102,12 @@ class Tools(
         return "Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}, battery $level, online=${connectivity.currentlyOnline()}"
     }
 
-    /** Tiny arithmetic evaluator. The model is bad at math; this isn't. */
-    private fun calculate(expr: String): Double {
-        val tokens = Regex("\\d+\\.?\\d*|[+\\-*/()]").findAll(expr).map { it.value }.toList()
-        var pos = 0
-        fun peek(): String? = tokens.getOrNull(pos)
+    /** Tiny arithmetic evaluator. The model is bad at math; this isn't.
+     *  Inner class because Kotlin local functions can't forward-reference
+     *  each other, and this parser is nothing but mutual recursion. */
+    private class CalcParser(private val tokens: List<String>) {
+        private var pos = 0
+        private fun peek(): String? = tokens.getOrNull(pos)
         fun parseExpr(): Double {
             var v = parseTerm()
             while (peek() == "+" || peek() == "-") {
@@ -116,7 +117,7 @@ class Tools(
             }
             return v
         }
-        fun parseTerm(): Double {
+        private fun parseTerm(): Double {
             var v = parseFactor()
             while (peek() == "*" || peek() == "/") {
                 val op = tokens[pos++]
@@ -125,13 +126,17 @@ class Tools(
             }
             return v
         }
-        fun parseFactor(): Double = when (val t = tokens.getOrNull(pos++)) {
+        private fun parseFactor(): Double = when (val t = tokens.getOrNull(pos++)) {
             "(" -> { val v = parseExpr(); pos++; v } // skip ')'
             "-" -> -parseFactor()
             null -> error("Bad expression")
             else -> t.toDouble()
         }
-        return parseExpr()
+    }
+
+    private fun calculate(expr: String): Double {
+        val tokens = Regex("\\d+\\.?\\d*|[+\\-*/()]").findAll(expr).map { it.value }.toList()
+        return CalcParser(tokens).parseExpr()
     }
 
     private fun setReminder(text: String, minutes: Long): String {
