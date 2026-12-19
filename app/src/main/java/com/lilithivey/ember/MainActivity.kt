@@ -87,6 +87,47 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
         ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    val update by vm.update.collectAsStateWithLifecycle()
+    update?.let { ui ->
+        // Update prompt. Install is a tap, never a surprise.
+        AlertDialog(
+            onDismissRequest = { if (!ui.downloading) vm.dismissUpdate() },
+            title = { Text("Update available") },
+            text = {
+                Column {
+                    Text(
+                        "Ember ${ui.release.tag} is out " +
+                            "(${"%.1f".format(ui.release.apkSize / 1e6)} MB). " +
+                            "You're on v${BuildConfig.VERSION_NAME}.",
+                        color = Bone, fontSize = 14.sp
+                    )
+                    if (ui.downloading) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { ui.progress ?: 0f }, color = Amber,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("Downloading… ${((ui.progress ?: 0f) * 100).toInt()}%",
+                            color = Muted, fontSize = 13.sp)
+                    }
+                    ui.error?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(it, color = Blood, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.installUpdate() }, enabled = !ui.downloading) {
+                    Text(if (ui.downloading) "Downloading…" else "Install")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissUpdate() }, enabled = !ui.downloading) {
+                    Text("Later")
+                }
+            }
+        )
+    }
     pendingDelete?.let { chat ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
@@ -547,6 +588,27 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             valueRange = 1f..100f,
             colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber)
         )
+
+        Spacer(Modifier.height(20.dp))
+        Text("Updates", color = Amber, fontWeight = FontWeight.Bold)
+        val updateChecking by vm.updateChecking.collectAsStateWithLifecycle()
+        val updateStatus by vm.updateStatus.collectAsStateWithLifecycle()
+        Text(
+            "Ember v${BuildConfig.VERSION_NAME}" +
+                if (BuildConfig.BUILD_RUN > 0) " (release v${BuildConfig.BUILD_RUN})" else " (local build)",
+            color = Muted, fontSize = 13.sp
+        )
+        updateStatus?.let { Text(it, color = Muted, fontSize = 13.sp) }
+        Button(
+            onClick = { vm.checkForUpdates(manual = true) },
+            enabled = online && !updateChecking
+        ) {
+            Text(when {
+                updateChecking -> "Checking…"
+                online -> "Check for updates"
+                else -> "Check for updates (offline — blocked)"
+            })
+        }
 
         Spacer(Modifier.height(20.dp))
         Text("Connectivity", color = Amber, fontWeight = FontWeight.Bold)

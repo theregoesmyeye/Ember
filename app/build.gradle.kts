@@ -12,8 +12,17 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 9
-        versionName = "1.7.1"
+        versionCode = 10
+        versionName = "1.8"
+        // CI embeds its run number so the updater can tell which
+        // release this build IS. Tags are v<run number>, versionCode
+        // is a different counter, and comparing them directly would
+        // "find" an update forever. Local builds get 0 and the
+        // updater falls back to dates like a peasant.
+        buildConfigField(
+            "int", "BUILD_RUN",
+            (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0).toString()
+        )
         // Phone-only app. x86_64 emulator libs were half the APK wearing a trench coat.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -45,7 +54,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 
 dependencies {

@@ -56,6 +56,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
+    // Self-updater state. Dialog shows when _update is non-null;
+    // nothing downloads or installs without Amy tapping Install.
+    val updater = Updater(app)
+    data class UpdateUi(
+        val release: Updater.Release,
+        val downloading: Boolean = false,
+        val progress: Float? = null,
+        val downloaded: java.io.File? = null,
+        val error: String? = null
+    )
+    private val _update = MutableStateFlow<UpdateUi?>(null)
+    val update: StateFlow<UpdateUi?> = _update.asStateFlow()
+    private val _updateChecking = MutableStateFlow(false)
+    val updateChecking: StateFlow<Boolean> = _updateChecking.asStateFlow()
+    private val _updateStatus = MutableStateFlow<String?>(null)
+    val updateStatus: StateFlow<String?> = _updateStatus.asStateFlow()
+
     // Chats deleted mid-generation stay deleted. Completion checks here
     // instead of resurrecting the file like a horror movie sequel. (B8)
     private val deletedIds = mutableSetOf<String>()
@@ -66,6 +83,84 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _chats.value = list
             if (_current.value == null) _current.value = list.firstOrNull()
             modelStore.refreshStatus()
+        }
+        // Launch update check: online only, silent on failure. Offline
+        // is a normal state here, not an error worth a dialog.
+        checkForUpdates(manual = false)
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        if (_updateChecking.value) return
+        if (!connectivity.currentlyOnline()) {
+            if (manual) _updateStatus.value = "Offline — update check is an online function and it's blocked."
+            return
+        }
+        _updateChecking.value = true
+        viewModelScope.launch {
+            runCatching { updater.check() }.fold(
+                onSuccess = { release ->
+                    when {
+                        release == null ->
+                            _updateStatus.value = "Up to date (v${BuildConfig.VERSION_NAME})."
+                        !manual && release.tag == updater.dismissedTag ->
+                            _updateStatus.value = "Update ${release.tag} available (dismissed)."
+                        else -> {
+                            _update.value = UpdateUi(release)
+                            _updateStatus.value = "Update ${release.tag} available."
+                        }
+                    }
+                },
+                onFailure = {
+                    if (it is CancellationException) throw it
+                    // Launch check fails silently; manual check reports.
+                    if (manual) _updateStatus.value = "Update check failed: ${it.message}"
+                }
+            )
+            _updateChecking.value = false
+        }
+    }
+
+    fun dismissUpdate() {
+        _update.value?.let { updater.dismissedTag = it.release.tag }
+        _update.value = null
+    }
+
+    fun installUpdate() {
+        val ui = _update.value ?: return
+        if (ui.downloading) return
+        if (!connectivity.currentlyOnline() && ui.downloaded == null) {
+            _update.value = ui.copy(error = "Offline — download blocked until you're back online.")
+            return
+        }
+        viewModelScope.launch {
+            val file = ui.downloaded ?: run {
+                _update.value = ui.copy(downloading = true, progress = 0f, error = null)
+                updater.download(ui.release) { p ->
+                    _update.value = _update.value?.copy(progress = p)
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = {
+                        if (it is CancellationException) throw it
+                        _update.value = _update.value?.copy(
+                            downloading = false, progress = null,
+                            error = "Download failed: ${it.message}")
+                        return@launch
+                    }
+                )
+            }
+            _update.value = _update.value?.copy(
+                downloading = false, progress = null, downloaded = file, error = null)
+            if (updater.canInstall()) {
+                runCatching { updater.install(file) }.onFailure {
+                    _update.value = _update.value?.copy(error = "Installer failed: ${it.message}")
+                }
+            } else {
+                // Downloaded and verified; now Android wants its toggle.
+                // Send Amy there, keep the file, Install tap resumes.
+                _update.value = _update.value?.copy(
+                    error = "Allow installs from Ember, then tap Install again.")
+                runCatching { updater.openInstallPermissionSettings() }
+            }
         }
     }
 
