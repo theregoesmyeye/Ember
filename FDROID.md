@@ -8,7 +8,7 @@ send a merge request to fdroiddata and survive review.
 
 - Public source, MIT LICENSE in root.
 - Fastlane metadata: `fastlane/metadata/android/en-US/` (title, short
-  and full description, changelogs for versionCodes 11 and 12).
+  and full description, changelogs for versionCodes 11, 12, and 13).
 - Draft fdroiddata recipe: `fdroid/com.lilithivey.ember.yml`.
 - Self-updater compiled out for F-Droid builds: pass `-Pfdroid=true`
   (the recipe does via `gradleprops`). That flips
@@ -80,6 +80,20 @@ and R8-shrunk; fine.
   reboot, like reminders should.
 - REQUEST_INSTALL_PACKAGES: GitHub build only; compiled out of the
   F-Droid build (see above).
+- RECORD_AUDIO: Whisper voice-in, requested only on first mic tap
+  with an explanation dialog. Audio never leaves the device when a
+  Whisper model is downloaded; the system-recognizer fallback is
+  labeled as possibly network-backed.
+- READ_CALENDAR / READ_CONTACTS: schedule/contact lookup tools,
+  requested only when first used, read-only.
+- Notification listener: opt-in twice (Ember switch + Android
+  grant), off by default, last 100 stored locally, clearable.
+- sherpa-onnx (Whisper runtime): Apache-2.0, via JitPack (trusted
+  repo per inclusion policy; expect .so scanner questions like
+  LiteRT-LM). Whisper weights MIT, user-downloaded with size shown
+  (tiny ~104 MB / base ~161 MB / small ~375 MB), delete/switch in
+  Settings. No NonFreeAssets issue for voice; Gemma remains the
+  declared one.
 
 ## Submission steps
 

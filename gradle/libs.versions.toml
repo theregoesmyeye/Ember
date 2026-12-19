@@ -25,3 +25,7 @@ litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-and
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+# Whisper voice-in runtime. Pinned to the docs-verified release;
+# newer majors may move the Kotlin API, and compile errors are
+# cheaper than runtime surprises but still not free.
+sherpa-onnx = { group = "com.github.k2-fsa.sherpa-onnx", name = "sherpa-onnx", version = "v1.13.5" }

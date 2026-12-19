@@ -8,6 +8,13 @@
          swaps it out in F-Droid builds (-Pfdroid=true), where the
          store handles updates and this permission is not welcome. -->
     <uses-permission android:name="${installPackagesPermission}" />
+    <!-- Lazy permissions: declared here, requested only when the
+         feature is first used, with an explanation first. Declaring
+         is not asking. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".EmberApp"
@@ -22,12 +29,36 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Share target: text from any app lands in Ember with
+                 summarize / save note / ask options. -->
+            <intent-filter android:label="Ask Ember">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter android:label="Ask Ember">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
+        <!-- Notification summaries: opt-in in Ember Settings plus
+             Android listener access. Off by default, local only. -->
+        <service
+            android:name=".EmberNotificationListener"
+            android:label="Ember notification summaries"
+            android:exported="false"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.lilithivey.ember.fileprovider"

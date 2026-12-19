@@ -11,6 +11,10 @@ When there's no internet, Ember knows it, says so, and turns off the parts that 
 - Tools: notes, memory, reminders, files, calculator, device info
 - Online, when online: web search, page fetch, weather. Gated, labeled, and honest about it
 - First-run onboarding: your name, Ember's vibe, your weather city, the model. Skippable, re-runnable from Settings
+- Share text into Ember from any app; attach documents and ask questions with citations
+- Voice input via downloadable Whisper models (tiny/base/small), transcribed on-device
+- Calendar, contacts, clipboard, and notification summaries — permissions asked only when first used, never at install
+- Plugin tools: define your own HTTP endpoints for the model to call
 - Editable persona/memory files, because your assistant should remember what *you* told it, not what a server farm inferred
 
 ## Screenshots
@@ -49,6 +53,7 @@ Play Protect may call Ember "potentially harmful." Translation: sideloaded, debu
 
 Newest first. The changelog is honest; the version numbers are aspirational.
 
+- **v2.0** — The usefulness bundle: share target, Whisper voice-in (pick tiny/base/small, download once, transcribe offline), stop button, document Q&A with chunk citations, clipboard/calendar/contacts/notification tools (permissions asked only when first used), KV-cache reuse so she stops re-reading the whole prompt every turn, and user-defined plugin HTTP tools. She also stopped introducing herself mid-reply.
 - **v1.9** — Ember is no longer hardcoded to one specific human. Onboarding for name/vibe/weather city/model, generic defaults, flame icon, F-Droid prep in the repo. Existing installs keep their persona; nobody gets wiped.
 - **v1.8.1** — Updater learned manners: release #18 is not version 18, and now it says so.
 - **v1.8** — Self-updater via GitHub Releases. Ember now nags you herself, no store required. Public repo, README with opinions, MIT license.
@@ -84,6 +89,7 @@ Ember stands on other people's work, like everything else:
 - [Jetpack Compose](https://developer.android.com/compose) + AndroidX — the UI, including the parts Ember generates itself
 - [Kotlin](https://kotlinlang.org) — the language, and the reason the comments can be this dry
 - [DuckDuckGo](https://duckduckgo.com) HTML search and [Open-Meteo](https://open-meteo.com) weather — the online tools, both free and keyless, as the gods intended
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) + [Whisper](https://github.com/openai/whisper) — on-device voice transcription, weights MIT, runtime Apache-2.0
 - GitHub Actions — builds every release so nobody has to own a build machine
 
 If Ember ever makes you money, go donate to one of them. If it breaks, that's on us.

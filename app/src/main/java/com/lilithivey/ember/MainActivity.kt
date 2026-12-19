@@ -1,7 +1,9 @@
 package com.lilithivey.ember
 
 import android.Manifest
+import android.content.Intent
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -42,8 +44,29 @@ val Amber = Color(0xFFE8A33D)
 val Blood = Color(0xFFB03A2E)
 
 class MainActivity : ComponentActivity() {
+    // Shared text from other apps. State, not a one-shot extra, so
+    // onNewIntent (singleTop) delivers while Ember is already open.
+    private val sharedState = mutableStateOf<String?>(null)
+
+    private fun extractShared(intent: Intent?) {
+        val text = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_PROCESS_TEXT ->
+                intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            else -> null
+        }
+        if (!text.isNullOrBlank()) sharedState.value = text
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractShared(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        extractShared(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -54,7 +77,7 @@ class MainActivity : ComponentActivity() {
                     error = Blood
                 )
             ) {
-                Surface(Modifier.fillMaxSize(), color = Charcoal) { AppRoot() }
+                Surface(Modifier.fillMaxSize(), color = Charcoal) { AppRoot(sharedState.value) { sharedState.value = null } }
             }
         }
     }
@@ -64,7 +87,11 @@ enum class Screen { CHAT, TOOLS, MEMORY, SETTINGS }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppRoot(vm: ChatViewModel = viewModel()) {
+fun AppRoot(
+    sharedIncoming: String? = null,
+    onSharedConsumed: () -> Unit = {},
+    vm: ChatViewModel = viewModel()
+) {
     var screen by remember { mutableStateOf(Screen.CHAT) }
     val online by vm.connectivity.online.collectAsStateWithLifecycle()
     val chats by vm.chats.collectAsStateWithLifecycle()
@@ -92,6 +119,61 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    // Shared text lands here; user chooses summarize/save/ask.
+    LaunchedEffect(sharedIncoming) {
+        if (!sharedIncoming.isNullOrBlank()) {
+            vm.handleSharedText(sharedIncoming)
+            onSharedConsumed()
+        }
+    }
+    val sharedText by vm.sharedText.collectAsStateWithLifecycle()
+    sharedText?.let { shared ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissShared() },
+            title = { Text("Shared with Ember") },
+            text = {
+                Column {
+                    Text(shared.take(500), color = Bone, fontSize = 13.sp,
+                        modifier = Modifier.heightIn(max = 200.dp)
+                            .verticalScroll(rememberScrollState()))
+                    if (shared.length > 500) Text("… (${shared.length} chars total)",
+                        color = Muted, fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { vm.sharedSummarize() }) { Text("Summarize") }
+                    TextButton(onClick = { vm.sharedSaveNote() }) { Text("Save note") }
+                    TextButton(onClick = { vm.sharedAsk() }) { Text("Ask about it") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissShared() }) { Text("Dismiss") }
+            }
+        )
+    }
+    // Lazy permission: explanation dialog first, system prompt only
+    // after the user taps Continue. Denial is graceful.
+    val permissionRequest by vm.permissionRequest.collectAsStateWithLifecycle()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> vm.permissionAnswered(granted) }
+    permissionRequest?.let { req ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissPermissionRequest() },
+            title = { Text(req.title) },
+            text = { Text(req.explanation, color = Bone, fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = { permissionLauncher.launch(req.permission) }) {
+                    Text("Continue")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.permissionAnswered(false) }) { Text("Not now") }
+            }
+        )
     }
 
     val update by vm.update.collectAsStateWithLifecycle()
@@ -271,6 +353,28 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
     val hasModel by vm.modelStore.hasModel.collectAsStateWithLifecycle()
     val userName by vm.userName.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
+    val attachedDoc by vm.attachedDoc.collectAsStateWithLifecycle()
+    val recording by vm.recording.collectAsStateWithLifecycle()
+    val transcribing by vm.transcribing.collectAsStateWithLifecycle()
+    val prefill by vm.prefill.collectAsStateWithLifecycle()
+    // Voice transcript / shared-ask text lands in the input for
+    // editing before send. Ember transcribes; the user approves.
+    LaunchedEffect(prefill) {
+        prefill?.let { input = it; vm.consumePrefill() }
+    }
+    val docLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { vm.attachDocument(it) } }
+    // System recognizer fallback when no Whisper model is downloaded.
+    // May use the network depending on device; the button says so.
+    val recognizerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val text = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+        if (!text.isNullOrBlank()) input = text
+    }
     val listState = rememberLazyListState()
     val messages = current?.messages ?: emptyList()
     // Cards/streaming belong to their chat, not whichever is open. (B8/B19)
@@ -324,24 +428,80 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
                 }
             }
         }
+        attachedDoc?.let { doc ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Filled.Description, null, tint = Amber, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("${doc.name} · ${doc.chunks.size} chunks", color = Muted,
+                    fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                Text("Detach", color = Blood, fontSize = 12.sp,
+                    modifier = Modifier.clickable { vm.clearDocument() }.padding(6.dp))
+            }
+        }
         Row(
             Modifier.fillMaxWidth().padding(12.dp),
             verticalAlignment = Alignment.Bottom
         ) {
+            IconButton(onClick = {
+                docLauncher.launch(arrayOf(
+                    "text/plain", "text/markdown", "text/csv", "application/json",
+                    "application/pdf", "text/*"
+                ))
+            }) { Icon(Icons.Filled.AttachFile, "Attach document", tint = Amber) }
+            IconButton(
+                onClick = {
+                    val model = vm.voiceStore.selected
+                    if (recording || vm.voiceStore.isDownloaded(model)) {
+                        vm.toggleRecording()
+                    } else {
+                        // No Whisper yet: system recognizer, honestly
+                        // labeled in Settings. It may phone home.
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Ember")
+                        }
+                        runCatching { recognizerLauncher.launch(intent) }
+                    }
+                },
+                enabled = !transcribing
+            ) {
+                Icon(
+                    if (recording) Icons.Filled.StopCircle else Icons.Filled.Mic,
+                    if (recording) "Stop recording" else "Voice input",
+                    tint = if (recording) Blood else Amber
+                )
+            }
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Message Ember…") },
+                placeholder = {
+                    Text(when {
+                        recording -> "Listening… tap mic to stop"
+                        transcribing -> "Transcribing on-device…"
+                        else -> "Message Ember…"
+                    })
+                },
                 maxLines = 5
             )
             Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = {
-                    if (input.isNotBlank()) { vm.send(input.trim()); input = "" }
-                },
-                enabled = !busy,
-                colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Charcoal)
-            ) { Icon(Icons.Filled.Send, "Send") }
+            if (busy) {
+                // Stop button: partial text is kept, marked stopped.
+                Button(
+                    onClick = { vm.stopGeneration() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Blood, contentColor = Bone)
+                ) { Icon(Icons.Filled.Stop, "Stop") }
+            } else {
+                Button(
+                    onClick = {
+                        if (input.isNotBlank()) { vm.send(input.trim()); input = "" }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Charcoal)
+                ) { Icon(Icons.Filled.Send, "Send") }
+            }
         }
     }
 }
@@ -361,9 +521,21 @@ fun MessageBubble(msg: Message, vm: ChatViewModel, userName: String = "User", is
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
             Column(Modifier.padding(12.dp)) {
-                Text(if (isUser) userName else "Ember",
-                    color = if (isUser) Amber else Blood,
-                    fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (isUser) userName else "Ember",
+                        color = if (isUser) Amber else Blood,
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f))
+                    if (!isStreaming) {
+                        val copyCtx = androidx.compose.ui.platform.LocalContext.current
+                        Icon(
+                            Icons.Filled.ContentCopy, "Copy message", tint = Muted,
+                            modifier = Modifier.size(14.dp).clickable {
+                                DeviceTools.copyToClipboard(copyCtx, msg.text)
+                            }.padding(2.dp)
+                        )
+                    }
+                }
                 if (isUser) {
                     Text(msg.text, color = Bone, fontSize = 15.sp)
                 } else {
@@ -428,7 +600,12 @@ fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             Button(onClick = { vm.runTool("datetime", JSONObject()) }) { Text("Date/time") }
             Button(onClick = { vm.runTool("note_list", JSONObject()) }) { Text("Notes") }
             Button(onClick = { vm.runTool("file_list", JSONObject()) }) { Text("Files") }
+            Button(onClick = { vm.runTool("calendar_events", JSONObject().put("days", 7)) }) { Text("Calendar") }
+            Button(onClick = { vm.runTool("notifications_summary", JSONObject()) }) { Text("Notifications") }
+            Button(onClick = { vm.runTool("read_clipboard", JSONObject()) }) { Text("Clipboard") }
         }
+        Text("Calendar/contacts ask permission only when first used.",
+            color = Muted, fontSize = 12.sp)
         Spacer(Modifier.height(20.dp))
         Text("Online tools", color = Amber, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Text(
@@ -636,6 +813,15 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier, onRun
         }
 
         Spacer(Modifier.height(20.dp))
+        VoiceSettings(vm, online)
+
+        Spacer(Modifier.height(20.dp))
+        NotificationSettings(vm)
+
+        Spacer(Modifier.height(20.dp))
+        PluginSettings(vm, online)
+
+        Spacer(Modifier.height(20.dp))
         Text("Connectivity", color = Amber, fontWeight = FontWeight.Bold)
         ConnectivityBadge(online)
         Text(
@@ -769,4 +955,239 @@ fun hidePartialBlocks(text: String): String {
     if (cut < 0) return text
     val before = text.substring(0, cut).trim()
     return if (before.isEmpty()) label else "$before\n\n$label"
+}
+
+
+@Composable
+fun VoiceSettings(vm: ChatViewModel, online: Boolean) {
+    val progress by vm.voiceStore.progress.collectAsStateWithLifecycle()
+    val downloading by vm.voiceStore.downloading.collectAsStateWithLifecycle()
+    var refresh by remember { mutableIntStateOf(0) }
+    Text("Voice input (Whisper)", color = Amber, fontWeight = FontWeight.Bold)
+    Text(
+        "On-device transcription. Pick a model, download it once, " +
+            "then the mic button works offline. No model? The mic falls " +
+            "back to Android's recognizer, which may use the network.",
+        color = Muted, fontSize = 13.sp
+    )
+    // refresh read so download/delete state re-renders
+    @Suppress("UNUSED_EXPRESSION") refresh
+    WhisperModel.entries.forEach { model ->
+        val downloaded = vm.voiceStore.isDownloaded(model)
+        val selected = vm.voiceStore.selected == model
+        Card(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (selected) Panel2 else Panel
+            )
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text(
+                    "${model.label} · ~${model.sizeMb} MB" +
+                        (if (selected) " · selected" else "") +
+                        (if (downloaded) " · downloaded" else ""),
+                    color = Bone, fontWeight = FontWeight.Bold, fontSize = 14.sp
+                )
+                Text(model.tradeoff, color = Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!downloaded) {
+                        Button(
+                            onClick = { vm.downloadWhisper(model); refresh++ },
+                            enabled = online && downloading == null
+                        ) {
+                            Text(when {
+                                downloading == model -> "Downloading…"
+                                online -> "Download"
+                                else -> "Download (offline)"
+                            })
+                        }
+                    } else {
+                        if (!selected) Button(onClick = {
+                            vm.selectWhisper(model); refresh++
+                        }) { Text("Use this") }
+                        Button(onClick = { vm.deleteWhisper(model); refresh++ }) {
+                            Text("Delete")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    progress?.let {
+        LinearProgressIndicator(progress = { it }, color = Amber,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+        Text("Downloading Whisper… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
+    }
+}
+
+@Composable
+fun NotificationSettings(vm: ChatViewModel) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    @Suppress("UNUSED_EXPRESSION") refresh
+    val enabled = NotificationStore.enabledIn(ctx)
+    val granted = NotificationStore.listenerGranted(ctx)
+    var showExplain by remember { mutableStateOf(false) }
+    Text("Notification summaries", color = Amber, fontWeight = FontWeight.Bold)
+    Text(
+        "Off by default. When on, Ember keeps the last 100 notifications " +
+            "on this phone only, so you can ask what you missed. Nothing " +
+            "leaves the device. This is the most sensitive thing Ember " +
+            "can see; turn it on like you mean it.",
+        color = Muted, fontSize = 13.sp
+    )
+    Text(
+        "Ember switch: ${if (enabled) "on" else "off"} · Android access: " +
+            if (granted) "granted" else "not granted" +
+            " · stored: ${NotificationStore.count(ctx)}",
+        color = Muted, fontSize = 13.sp
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!enabled) {
+            Button(onClick = { showExplain = true }) { Text("Enable…") }
+        } else {
+            Button(onClick = {
+                NotificationStore.setEnabled(ctx, false); refresh++
+            }) { Text("Turn off") }
+            if (!granted) Button(onClick = {
+                runCatching {
+                    ctx.startActivity(
+                        Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }) { Text("Grant Android access") }
+        }
+        Button(onClick = { NotificationStore.clear(ctx); refresh++ }) {
+            Text("Clear stored")
+        }
+    }
+    if (showExplain) {
+        AlertDialog(
+            onDismissRequest = { showExplain = false },
+            title = { Text("Notification summaries") },
+            text = {
+                Text(
+                    "Ember will store recent notifications locally (last 100) " +
+                        "so the model can summarize what you missed. Android " +
+                        "will ask you to grant listener access next. You can " +
+                        "turn this off and clear the stored list any time.",
+                    color = Bone, fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showExplain = false
+                    NotificationStore.setEnabled(ctx, true)
+                    refresh++
+                    runCatching {
+                        ctx.startActivity(
+                            Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }) { Text("Continue") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExplain = false }) { Text("Not now") }
+            }
+        )
+    }
+}
+
+@Composable
+fun PluginSettings(vm: ChatViewModel, online: Boolean) {
+    var refresh by remember { mutableIntStateOf(0) }
+    @Suppress("UNUSED_EXPRESSION") refresh
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var method by remember { mutableStateOf("GET") }
+    var headers by remember { mutableStateOf("") }
+    var importText by remember { mutableStateOf("") }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+
+    Text("Plugin tools", color = Amber, fontWeight = FontWeight.Bold)
+    Text(
+        "Your own HTTP tools for the model. URL template may contain " +
+            "{input}. Online-gated, localhost/LAN refused, stored locally.",
+        color = Muted, fontSize = 13.sp
+    )
+    vm.pluginStore.list().forEach { plugin ->
+        Card(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            colors = CardDefaults.cardColors(containerColor = Panel2)
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Text("${plugin.name} · ${plugin.method}" +
+                    if (plugin.enabled) "" else " · disabled",
+                    color = Bone, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(plugin.description, color = Muted, fontSize = 12.sp)
+                Text(plugin.urlTemplate, color = Muted, fontSize = 12.sp, maxLines = 2)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { vm.testPlugin(plugin) }, enabled = online) {
+                        Text("Test")
+                    }
+                    Button(onClick = {
+                        vm.pluginStore.upsert(plugin.copy(enabled = !plugin.enabled))
+                        refresh++
+                    }) { Text(if (plugin.enabled) "Disable" else "Enable") }
+                    Button(onClick = { vm.pluginStore.delete(plugin.name); refresh++ }) {
+                        Text("Delete")
+                    }
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(name, { name = it }, label = { Text("Name (a-z, 0-9, _)") },
+        modifier = Modifier.fillMaxWidth(), singleLine = true)
+    OutlinedTextField(description, { description = it },
+        label = { Text("Description for the model") },
+        modifier = Modifier.fillMaxWidth(), singleLine = true)
+    OutlinedTextField(url, { url = it },
+        label = { Text("URL template, {input} placeholder") },
+        modifier = Modifier.fillMaxWidth(), singleLine = true)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = method == "GET", onClick = { method = "GET" },
+            label = { Text("GET") })
+        FilterChip(selected = method == "POST", onClick = { method = "POST" },
+            label = { Text("POST") })
+    }
+    OutlinedTextField(headers, { headers = it },
+        label = { Text("Headers, one per line (Name: value)") },
+        modifier = Modifier.fillMaxWidth(), maxLines = 3)
+    Button(
+        onClick = {
+            val plugin = PluginTool.fromJson(
+                JSONObject().put("name", name.trim().lowercase())
+                    .put("description", description).put("url", url.trim())
+                    .put("method", method).put("headers", headers)
+            )
+            if (plugin == null) {
+                vm.showNotice("Invalid plugin: name must be a-z/0-9/_ and URL must start http(s)://")
+            } else {
+                vm.pluginStore.upsert(plugin)
+                name = ""; description = ""; url = ""; headers = ""
+                refresh++
+            }
+        },
+        enabled = name.isNotBlank() && url.isNotBlank()
+    ) { Text("Add plugin tool") }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = {
+            DeviceTools.copyToClipboard(ctx, vm.pluginStore.exportJson())
+        }) { Text("Export to clipboard") }
+    }
+    OutlinedTextField(importText, { importText = it },
+        label = { Text("Import plugin JSON") },
+        modifier = Modifier.fillMaxWidth(), maxLines = 3)
+    Button(
+        onClick = {
+            runCatching { vm.pluginStore.importJson(importText) }
+                .onSuccess { importText = ""; refresh++ }
+        },
+        enabled = importText.isNotBlank()
+    ) { Text("Import") }
 }

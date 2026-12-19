@@ -83,7 +83,35 @@ class LlmEngine(private val context: Context) {
         return Engine(config).also { it.initialize() }
     }
 
+    // Persistent conversation for KV-cache reuse. One session at a
+    // time (the open chat); switching chats or changing persona/
+    // tools/sampler invalidates it and the next turn re-prefills
+    // from folded history. Reuse is an optimization, never a
+    // correctness requirement: any doubt, rebuild.
+    private var sessionConversation: Conversation? = null
+    private var sessionKey: String? = null
+    private var sessionSystemHash: Int = 0
+    private var sessionChars: Int = 0
+
+    private fun systemHash(systemPrompt: String): Int =
+        systemPrompt.hashCode() * 31 + temperature.hashCode() * 7 + topK
+
+    /** True when the live conversation already holds this chat's
+     *  history under this exact system prompt, so the caller can
+     *  send only the new message instead of re-folding history. */
+    fun sessionMatches(key: String?, systemPrompt: String): Boolean =
+        key != null && sessionConversation != null && sessionKey == key &&
+            sessionSystemHash == systemHash(systemPrompt) && sessionChars < 12_000
+
+    fun invalidateSession() {
+        try { sessionConversation?.close() } catch (_: Throwable) {}
+        sessionConversation = null
+        sessionKey = null
+        sessionChars = 0
+    }
+
     private fun closeLocked() {
+        invalidateSession()
         try { engine?.close() } catch (_: Throwable) {}
         engine = null
         loadedPath = null
@@ -136,28 +164,40 @@ class LlmEngine(private val context: Context) {
     }
 
     /**
-     * One turn, streamed. Whole generation holds the engine mutex (B3):
-     * import/retest/unload queue behind it instead of closing the model
-     * under a live reply. Fresh Conversation per turn — persistent KV
-     * reuse investigated for v1.7, deferred: system prompt changes every
-     * turn (time/connectivity/persona) and history is folded into the
-     * user prompt, so reuse needs an invalidation redesign, not a flag.
+     * One turn, streamed. Whole generation holds the engine mutex (B3).
+     * KV reuse (v2.0): when [sessionKey] + system prompt match the live
+     * conversation, [userPrompt] is only the new message and the KV
+     * cache carries history — no re-prefill. Otherwise a fresh
+     * conversation is built and [userPrompt] must carry folded history.
+     * Caller checks [sessionMatches] to decide which prompt to build.
+     * Any error or cancellation invalidates the session; next turn
+     * rebuilds from history. Fallback is the old behavior, always.
      */
-    fun generate(modelFile: File, systemPrompt: String, userPrompt: String): Flow<String> = flow {
+    fun generate(
+        modelFile: File, systemPrompt: String, userPrompt: String,
+        sessionKey: String? = null
+    ): Flow<String> = flow {
         mutex.withLock {
             ensureLoadedLocked(modelFile)
             try {
-                streamOnce(systemPrompt, userPrompt) { emit(it) }
+                streamOnce(systemPrompt, userPrompt, sessionKey) { emit(it) }
             } catch (ce: CancellationException) {
+                // A cancelled generation may leave the conversation
+                // mid-token. Don't trust it; rebuild next turn.
+                invalidateSession()
                 throw ce // B4: cancellation is not a GPU failure. Ever.
             } catch (t: Throwable) {
+                invalidateSession()
                 // Retry on CPU only if GPU died before emitting anything.
                 // Partial text + full retry = duplicated reply (v1.6).
                 if (_backend.value == EngineBackend.GPU && !emittedAny) {
                     prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
                     withContext(Dispatchers.IO) { closeLocked() }
                     ensureLoadedLocked(modelFile)
-                    streamOnce(systemPrompt, userPrompt) { emit(it) }
+                    // Session is gone; caller prompt may be delta-only.
+                    // Retry with what we have — worst case the model
+                    // answers without history once, honestly.
+                    streamOnce(systemPrompt, userPrompt, sessionKey) { emit(it) }
                 } else throw t
             }
         }
@@ -168,18 +208,26 @@ class LlmEngine(private val context: Context) {
     private suspend fun streamOnce(
         systemPrompt: String,
         userPrompt: String,
+        sessionKey: String?,
         emit: suspend (String) -> Unit
     ) {
         val eng = engine ?: error("Engine vanished. Rude.")
         emittedAny = false
-        var conversation: Conversation? = null
-        try {
-            conversation = eng.createConversation(
+        val reuse = sessionMatches(sessionKey, systemPrompt)
+        if (!reuse) {
+            invalidateSession()
+            sessionConversation = eng.createConversation(
                 ConversationConfig(
                     systemInstruction = Contents.of(Content.Text(systemPrompt)),
                     samplerConfig = SamplerConfig(topK = topK, topP = 0.95, temperature = temperature.toDouble())
                 )
             )
+            this.sessionKey = sessionKey
+            sessionSystemHash = systemHash(systemPrompt)
+            sessionChars = systemPrompt.length
+        }
+        val conversation = sessionConversation ?: error("Conversation vanished. Rude.")
+        try {
             var emitted = ""
             conversation.sendMessageAsync(userPrompt).collect { message ->
                 val text = message.contents.contents
@@ -194,11 +242,16 @@ class LlmEngine(private val context: Context) {
                     if (delta.isNotEmpty()) { emittedAny = true; emit(delta) }
                 }
             }
+            sessionChars += userPrompt.length + emitted.length
+            // Approx context guard: 4096 tokens is not a suggestion.
+            // Past ~12k chars of session, next turn rebuilds folded.
+            if (sessionChars > 12_000) invalidateSession()
         } catch (cap: OutputCapException) {
             emit("\n[truncated — Ember would not stop talking]")
-        } finally {
-            try { conversation?.close() } catch (_: Throwable) {}
+            invalidateSession()
         }
+        // Conversation stays open for KV reuse; closeLocked and
+        // invalidateSession own its funeral arrangements.
     }
 
     private class OutputCapException : Exception()

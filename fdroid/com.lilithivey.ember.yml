@@ -2,7 +2,7 @@
 # This file does nothing sitting here. It becomes real when copied to
 # metadata/com.lilithivey.ember.yml in a fork of gitlab.com/fdroid/fdroiddata
 # and sent as a merge request titled "New App: com.lilithivey.ember".
-# Fill in the commit hash of the v1.9 tag before submitting; a recipe
+# Fill in the commit hash of the v2.0 tag before submitting; a recipe
 # pointing at a moving branch is a recipe for rejection.
 Categories:
   - Internet
@@ -32,9 +32,9 @@ RepoType: git
 Repo: https://github.com/theregoesmyeye/Ember.git
 
 Builds:
-  - versionName: 1.9
-    versionCode: 12
-    commit: REPLACE_WITH_V1.9_TAG_COMMIT_HASH
+  - versionName: 2.0
+    versionCode: 13
+    commit: REPLACE_WITH_V2.0_TAG_COMMIT_HASH
     subdir: app
     gradle:
       - yes
@@ -49,5 +49,5 @@ Builds:
 
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags
-CurrentVersion: 1.9
-CurrentVersionCode: 12
+CurrentVersion: 2.0
+CurrentVersionCode: 13

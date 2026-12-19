@@ -1,0 +1,1 @@
+v2.0 usefulness bundle: share target, Whisper voice-in with model picker, stop button, document Q&A, clipboard/calendar/contacts/notification tools (lazy permissions), KV-cache reuse, plugin HTTP tools.

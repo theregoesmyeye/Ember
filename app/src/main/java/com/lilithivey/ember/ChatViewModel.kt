@@ -9,6 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -28,7 +30,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val modelStore = ModelStore(app)
     val engine = LlmEngine(app)
     private val chatStore = ChatStore(app)
-    private val tools = Tools(app, workspace, persona, connectivity, profile)
+    val pluginStore = PluginStore(app)
+    val documentStore = DocumentStore(app)
+    val voiceStore = VoiceStore(app)
+    private val tools = Tools(app, workspace, persona, connectivity, profile, pluginStore, documentStore)
 
     // Onboarding gate. Fresh installs see setup; existing installs
     // were migrated in PersonaStore and never see it uninvited.
@@ -136,6 +141,197 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     // Chats deleted mid-generation stay deleted. Completion checks here
     // instead of resurrecting the file like a horror movie sequel. (B8)
     private val deletedIds = mutableSetOf<String>()
+
+    // --- v2.0 state -------------------------------------------------
+    private var generationJob: Job? = null
+    @Volatile private var partialReply: String = ""
+    @Volatile private var activeChatId: String? = null
+
+    data class PermissionRequest(
+        val permission: String, val title: String, val explanation: String,
+        val resendText: String? = null
+    )
+    private val _permissionRequest = MutableStateFlow<PermissionRequest?>(null)
+    val permissionRequest: StateFlow<PermissionRequest?> = _permissionRequest.asStateFlow()
+
+    private val _attachedDoc = MutableStateFlow<EmberDocument?>(null)
+    val attachedDoc: StateFlow<EmberDocument?> = _attachedDoc.asStateFlow()
+
+    private val _sharedText = MutableStateFlow<String?>(null)
+    val sharedText: StateFlow<String?> = _sharedText.asStateFlow()
+    private val _prefill = MutableStateFlow<String?>(null)
+    val prefill: StateFlow<String?> = _prefill.asStateFlow()
+
+    private val recorder = VoiceRecorder()
+    private val _recording = MutableStateFlow(false)
+    val recording: StateFlow<Boolean> = _recording.asStateFlow()
+    private val _transcribing = MutableStateFlow(false)
+    val transcribing: StateFlow<Boolean> = _transcribing.asStateFlow()
+
+    fun consumePrefill(): String? = _prefill.value.also { _prefill.value = null }
+    fun dismissShared() { _sharedText.value = null }
+
+    /** Share target entry: text arrives, user picks what to do. */
+    fun handleSharedText(text: String) {
+        if (text.isBlank()) return
+        _sharedText.value = text.take(20_000)
+    }
+
+    fun sharedSummarize() {
+        val text = _sharedText.value ?: return
+        _sharedText.value = null
+        send("Summarize this:\n\n" + text.take(6000))
+    }
+
+    fun sharedSaveNote() {
+        val text = _sharedText.value ?: return
+        _sharedText.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val name = workspace.addNote("Shared ${java.text.SimpleDateFormat("MMM d h:mm a", java.util.Locale.US).format(java.util.Date())}", text)
+            _notice.value = "Saved as note $name."
+        }
+    }
+
+    fun sharedAsk() {
+        val text = _sharedText.value ?: return
+        _sharedText.value = null
+        _prefill.value = text.take(6000)
+    }
+
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            _notice.value = "Reading document…"
+            runCatching { withContext(Dispatchers.IO) { documentStore.attach(uri) } }.fold(
+                onSuccess = { doc ->
+                    _attachedDoc.value = doc
+                    tools.attachedDocument = doc
+                    _notice.value = "Attached ${doc.name} (${doc.chunks.size} chunks). Ask away; answers cite chunks."
+                },
+                onFailure = { _notice.value = "Attach failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun clearDocument() {
+        _attachedDoc.value?.let { documentStore.delete(it.id) }
+        _attachedDoc.value = null
+        tools.attachedDocument = null
+        _notice.value = "Document detached."
+    }
+
+    /** Permission dialog flow: explanation first, system prompt second,
+     *  denial is a shrug, grant re-sends the original message. */
+    fun requestPermission(permission: String, resendText: String? = null) {
+        val (title, why) = when (permission) {
+            android.Manifest.permission.READ_CALENDAR ->
+                "Calendar access" to "Ember can read your upcoming events to answer schedule questions. Read-only, on-device, asked only now that you used it."
+            android.Manifest.permission.READ_CONTACTS ->
+                "Contacts access" to "Ember can look up names, numbers, and emails you ask about. Read-only, on-device, asked only now that you used it."
+            android.Manifest.permission.RECORD_AUDIO ->
+                "Microphone access" to "Voice input records only while you hold the mic button, and Whisper transcribes on-device. Asked only now that you tapped it."
+            else -> "Permission" to "Ember needs this for the feature you just used."
+        }
+        _permissionRequest.value = PermissionRequest(permission, title, why, resendText)
+    }
+
+    fun permissionAnswered(granted: Boolean) {
+        val req = _permissionRequest.value
+        _permissionRequest.value = null
+        if (granted) {
+            _notice.value = "Granted. Ember can use that now."
+            req?.resendText?.let { send(it) }
+        } else {
+            _notice.value = "No access granted — that feature stays off. Everything else works."
+        }
+    }
+
+    fun dismissPermissionRequest() { _permissionRequest.value = null }
+
+    /** Stop button: cancel generation, keep partial text, mark it. */
+    fun stopGeneration() {
+        if (!_busy.value) return
+        generationJob?.cancel()
+        _notice.value = "Stopped."
+    }
+
+    // Voice ----------------------------------------------------------
+    fun toggleRecording() {
+        if (_recording.value) {
+            _recording.value = false
+            _transcribing.value = true
+            viewModelScope.launch {
+                val samples = withContext(Dispatchers.IO) { recorder.stop() }
+                val model = voiceStore.selected
+                if (voiceStore.isDownloaded(model)) {
+                    runCatching {
+                        withContext(Dispatchers.Default) {
+                            WhisperTranscriber.transcribe(voiceStore, model, samples)
+                        }
+                    }.fold(
+                        onSuccess = { text ->
+                            if (text.isBlank()) _notice.value = "Whisper heard nothing. Try again, closer."
+                            else _prefill.value = text
+                        },
+                        onFailure = { _notice.value = "Transcription failed: ${it.message}" }
+                    )
+                } else {
+                    _notice.value = "No Whisper model downloaded — pick one in Settings, or use the system recognizer button."
+                }
+                _transcribing.value = false
+            }
+        } else {
+            if (!DeviceTools.hasPermission(getApplication(), android.Manifest.permission.RECORD_AUDIO)) {
+                requestPermission(android.Manifest.permission.RECORD_AUDIO)
+                return
+            }
+            if (recorder.start()) _recording.value = true
+            else _notice.value = "Microphone wouldn't start. Another app may be hogging it."
+        }
+    }
+
+    fun downloadWhisper(model: WhisperModel) {
+        if (!connectivity.currentlyOnline()) {
+            _notice.value = "Offline — Whisper download is an online function and it's blocked."
+            return
+        }
+        viewModelScope.launch {
+            _notice.value = "Downloading Whisper ${model.label} (~${model.sizeMb} MB)…"
+            voiceStore.download(model).fold(
+                onSuccess = { _notice.value = "Whisper ${model.label} ready. Hold the mic and talk." },
+                onFailure = { _notice.value = "Whisper download failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun deleteWhisper(model: WhisperModel) {
+        WhisperTranscriber.release()
+        voiceStore.delete(model)
+        _notice.value = "Whisper ${model.label} deleted."
+    }
+
+    fun selectWhisper(model: WhisperModel) {
+        voiceStore.selected = model
+        _notice.value = "Voice model: ${model.label}" +
+            if (voiceStore.isDownloaded(model)) "." else " (not downloaded yet)."
+    }
+
+    // Plugins --------------------------------------------------------
+    fun showNotice(text: String) { _notice.value = text }
+
+    fun testPlugin(plugin: PluginTool) {
+        if (!connectivity.currentlyOnline()) {
+            _notice.value = "Offline — plugin test is blocked."
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { PluginRunner.run(plugin, "test") }
+            }.fold(
+                onSuccess = { _notice.value = "Plugin ${plugin.name} works: ${it.take(200)}" },
+                onFailure = { _notice.value = "Plugin ${plugin.name} failed: ${it.message}" }
+            )
+        }
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -245,8 +441,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val placeholderLine = Regex(
         "(?im)^[ \t]*\\[(?:interface|tool call)[^\\]]*\\][ \t]*$"
     )
-    private fun sanitizeReply(text: String): String =
-        placeholderLine.replace(text, "").replace(Regex("\n{3,}"), "\n\n").trim()
+    private fun sanitizeReply(text: String): String {
+        var out = placeholderLine.replace(text, "")
+        // The prompt ends "Ember:" and E2B sometimes echoes the label
+        // as its first word. Strip leading name labels (Ember or the
+        // user's) before display/save. Same parrot, new perch.
+        val who = Regex.escape(profile.displayName)
+        out = out.replace(
+            Regex("(?im)^[ \t]*(?:Ember|$who)[ \t]*:[ \t]*"), ""
+        )
+        return out.replace(Regex("\n{3,}"), "\n\n").trim()
+    }
 
 
     private fun refreshChats() {
@@ -369,7 +574,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Direct tool run from the Tools screen (buttons, not model). */
     fun runTool(name: String, args: org.json.JSONObject) {
-        if (name !in ToolProtocol.ONLINE_TOOLS && name !in ToolProtocol.OFFLINE_TOOLS) {
+        if (name !in ToolProtocol.ONLINE_TOOLS && name !in ToolProtocol.OFFLINE_TOOLS &&
+            pluginStore.find(name) == null) {
             _notice.value = "Unknown tool: $name"; return
         }
         if (_busy.value || _downloading.value || _importing.value) {
@@ -377,6 +583,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val result = tools.execute(ToolCall(name, args))
+            result.needsPermission?.let { requestPermission(it) }
             _toolCards.value = (_toolCards.value +
                 ToolCard(result.name, result.output, result.ok, result.blockedOffline, _current.value?.id))
                 .takeLast(20)
@@ -399,7 +606,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _busy.value = true
-        viewModelScope.launch {
+        generationJob = viewModelScope.launch {
             try {
                 val chat = _current.value ?: withContext(Dispatchers.IO) {
                     chatStore.create().also {
@@ -418,11 +625,29 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 _streamingChatId.value = chat.id
                 _streaming.value = ""
 
+                activeChatId = chat.id
+                partialReply = ""
                 val online = connectivity.currentlyOnline()
                 val system = withContext(Dispatchers.IO) {
-                    ContextAssembler.systemPrompt(persona, online)
+                    ContextAssembler.systemPrompt(persona, online, pluginStore.enabled())
                 }
-                var prompt = ContextAssembler.userPrompt(history, text, profile.displayName)
+                // Document context rides with the question; retrieval
+                // picks chunks, model cites them.
+                val docContext = _attachedDoc.value?.let { doc ->
+                    withContext(Dispatchers.IO) { documentStore.contextFor(doc, text) }
+                }
+                val effectiveText = if (docContext != null) "$docContext\n\nQuestion: $text" else text
+                // KV reuse: live session for this chat+system means the
+                // cache holds history; send only the new message.
+                // Otherwise fold history like always. (v2.0)
+                var prompt = if (engine.sessionMatches(chat.id, system)) {
+                    val now = java.text.SimpleDateFormat(
+                        "EEEE, MMMM d, yyyy h:mm a z", java.util.Locale.US
+                    ).format(java.util.Date())
+                    "[Current time: $now]\n$effectiveText"
+                } else {
+                    ContextAssembler.userPrompt(history, effectiveText, profile.displayName)
+                }
                 var finalText = ""
                 val toolResults = StringBuilder()
                 // Tool loop: max 3 tool rounds + one final answer round.
@@ -430,8 +655,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 for (round in 0..3) {
                     val sb = StringBuilder()
                     var lastFlush = 0L
-                    engine.generate(model, system, prompt).collect { delta ->
+                    engine.generate(model, system, prompt, sessionKey = chat.id).collect { delta ->
                         sb.append(delta)
+                        partialReply = sb.toString()
                         // Throttle recomposition to ~20fps. Per-token UI
                         // updates are just battery arson. (P4)
                         val now = System.currentTimeMillis()
@@ -453,6 +679,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     _streaming.value = ""
                     val result = tools.execute(call)
+                    result.needsPermission?.let { perm ->
+                        // Explanation dialog; grant re-sends the message.
+                        requestPermission(perm, resendText = text)
+                        finalText = "I need access for that — Ember will ask you now. " +
+                            "Grant it and I'll run it again; deny it and we move on."
+                        break
+                    }
                     _toolCards.value = (_toolCards.value +
                         ToolCard(result.name, result.output, result.ok, result.blockedOffline, chat.id))
                         .takeLast(20)
@@ -479,7 +712,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (_current.value?.id == chat.id) _current.value = chat
                 }
             } catch (ce: CancellationException) {
-                throw ce
+                // Stop button (or VM death). Keep partial text marked
+                // stopped instead of vanishing it; session already
+                // invalidated by the engine.
+                val partial = sanitizeReply(partialReply)
+                val chatId = activeChatId
+                if (partial.isNotBlank() && chatId != null) {
+                    val chat = _current.value?.takeIf { it.id == chatId }
+                    if (chat != null) {
+                        chat.messages.add(Message("assistant", "$partial\n[stopped]"))
+                        // Cancelled job: IO needs NonCancellable or the
+                        // save dies with the generation it mourns.
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            synchronized(deletedIds) {
+                                if (chat.id !in deletedIds) chatStore.save(chat)
+                            }
+                        }
+                        refreshChats()
+                    }
+                }
+                // Don't rethrow into viewModelScope: stop is a feature,
+                // not a crash. (Job cancellation still ends the launch.)
             } catch (t: Throwable) {
                 _notice.value = "Generation failed: ${t.message}"
             } finally {

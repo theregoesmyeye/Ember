@@ -22,28 +22,40 @@ import java.util.Date
 import java.util.Locale
 
 data class ToolCall(val name: String, val args: JSONObject)
-data class ToolResult(val name: String, val ok: Boolean, val output: String, val blockedOffline: Boolean = false)
+data class ToolResult(val name: String, val ok: Boolean, val output: String, val blockedOffline: Boolean = false, val needsPermission: String? = null)
 
 object ToolProtocol {
     val ONLINE_TOOLS = setOf("web_search", "web_fetch", "weather")
     val OFFLINE_TOOLS = setOf(
         "note_add", "note_list", "memory_search", "memory_add",
-        "reminder_set", "file_list", "file_read", "device_info", "calculate", "datetime"
+        "reminder_set", "file_list", "file_read", "device_info", "calculate", "datetime",
+        "copy_to_clipboard", "read_clipboard", "calendar_events", "contact_lookup",
+        "notifications_summary", "doc_search"
     )
+    // Plugin tools are user-defined; the registry is refreshed whenever
+    // the prompt is built so the parser knows their names too.
+    @Volatile var pluginNames: Set<String> = emptySet()
 
-    fun instructions(online: Boolean): String = """
+    fun instructions(online: Boolean, plugins: List<PluginTool> = emptyList()): String {
+        pluginNames = plugins.map { it.name }.toSet()
+        val pluginLine = if (plugins.isEmpty()) "" else
+            "\nUser plugin tools (online): " + plugins.joinToString(" ") {
+                "${it.name}(input) — ${it.description}"
+            }
+        return """
         TOOLS: need one? Reply ONLY:
         ```tool
         {"tool":"note_add","args":{"title":"x","body":"y"}}
         ```
         One per reply; result comes back, then answer. NEVER claim you searched/checked/did anything before the tool result exists. No result = not done.
-        Offline: note_add(title,body) note_list() memory_search(query) memory_add(text) reminder_set(text,minutes_from_now) file_list() file_read(path) device_info() calculate(expression) datetime().
-        Online: web_search(query) web_fetch(url) weather(city). weather with no city uses the user's saved location.
+        Offline: note_add(title,body) note_list() memory_search(query) memory_add(text) reminder_set(text,minutes_from_now) file_list() file_read(path) device_info() calculate(expression) datetime() copy_to_clipboard(text) read_clipboard() calendar_events(days) contact_lookup(name) notifications_summary() doc_search(query).
+        Online: web_search(query) web_fetch(url) weather(city). weather with no city uses the user's saved location.$pluginLine
         CONNECTIVITY: ${if (online) "ONLINE, online tools work." else "OFFLINE. Online tools are BLOCKED and will fail. Say so plainly, offer local alternatives. Never claim to browse."}
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     fun parse(text: String): ToolCall? {
-        val known = ONLINE_TOOLS + OFFLINE_TOOLS
+        val known = ONLINE_TOOLS + OFFLINE_TOOLS + pluginNames
         val trimmed = text.trim()
         // Format 1: JSON, fenced or bare. The fence anchor makes the
         // non-greedy match backtrack to the OUTER brace; v1.6 matched the
@@ -85,13 +97,15 @@ object ToolProtocol {
         if (args.length() == 0) {
             Regex("\"([^\"]+)\"").find(argText)?.let { m ->
                 val key = when (name) {
-                    "web_search", "memory_search" -> "query"
+                    "web_search", "memory_search", "doc_search" -> "query"
+                    "contact_lookup" -> "name"
+                    "copy_to_clipboard" -> "text"
                     "web_fetch" -> "url"
                     "weather" -> "city"
                     "calculate" -> "expression"
                     "file_read" -> "path"
                     "memory_add", "reminder_set" -> "text"
-                    else -> "query"
+                    else -> "input"
                 }
                 args.put(key, m.groupValues[1])
             }
@@ -105,20 +119,48 @@ class Tools(
     private val workspace: WorkspaceStore,
     private val persona: PersonaStore,
     private val connectivity: Connectivity,
-    private val profile: ProfileStore
+    private val profile: ProfileStore,
+    private val plugins: PluginStore = PluginStore(context),
+    private val documents: DocumentStore = DocumentStore(context)
 ) {
+    // Set by the VM when a document is attached to the chat.
+    @Volatile var attachedDocument: EmberDocument? = null
     suspend fun execute(call: ToolCall): ToolResult = withContext(Dispatchers.IO) { executeIo(call) }
 
     private suspend fun executeIo(call: ToolCall): ToolResult {
+        // Plugin tools are online tools wearing a name tag.
+        val plugin = plugins.find(call.name)
         // The gate. Not a suggestion, not a vibe — a gate.
-        if (call.name in ToolProtocol.ONLINE_TOOLS && !connectivity.currentlyOnline()) {
+        if ((call.name in ToolProtocol.ONLINE_TOOLS || plugin != null) &&
+            !connectivity.currentlyOnline()) {
             return ToolResult(
                 call.name, ok = false, blockedOffline = true,
                 output = "BLOCKED: ${call.name} needs internet and the phone is offline. Tell the user plainly; offer an offline alternative."
             )
         }
+        // Lazy permissions: asked only when the feature is first used,
+        // with an explanation dialog before the system prompt. The VM
+        // turns needsPermission into that dialog; denial is graceful.
+        val permissionFor = mapOf(
+            "calendar_events" to android.Manifest.permission.READ_CALENDAR,
+            "contact_lookup" to android.Manifest.permission.READ_CONTACTS
+        )
+        permissionFor[call.name]?.let { perm ->
+            if (!DeviceTools.hasPermission(context, perm)) {
+                return ToolResult(
+                    call.name, ok = false,
+                    output = "PERMISSION_NEEDED: Ember doesn't have access yet. " +
+                        "The user will be asked; tell them why in one sentence.",
+                    needsPermission = perm
+                )
+            }
+        }
         return runCatching {
-            when (call.name) {
+            when {
+                plugin != null -> PluginRunner.run(
+                    plugin, call.args.optString("input").ifBlank { call.args.optString("query") }
+                )
+                else -> when (call.name) {
                 "note_add" -> "Saved note ${workspace.addNote(call.args.optString("title", "Note"), call.args.optString("body"))}"
                 "note_list" -> workspace.listNotes().joinToString("\n") { it.name }.ifBlank { "No notes yet." }
                 "memory_search" -> workspace.searchMemory(call.args.optString("query"), persona)
@@ -135,7 +177,26 @@ class Tools(
                 "web_search" -> webSearch(call.args.optString("query"))
                 "web_fetch" -> webFetch(call.args.optString("url"))
                 "weather" -> weather(call.args.optString("city"))
+                "copy_to_clipboard" -> withContext(Dispatchers.Main) {
+                    DeviceTools.copyToClipboard(context, call.args.optString("text"))
+                }
+                "read_clipboard" -> withContext(Dispatchers.Main) {
+                    DeviceTools.readClipboard(context)
+                }
+                "calendar_events" -> DeviceTools.calendarEvents(
+                    context, call.args.optInt("days", 7)
+                )
+                "contact_lookup" -> DeviceTools.contactLookup(
+                    context, call.args.optString("name").ifBlank { call.args.optString("query") }
+                )
+                "notifications_summary" -> NotificationStore.recent(context)
+                "doc_search" -> {
+                    val doc = attachedDocument
+                        ?: return@runCatching "No document attached. Tell the user to tap the attach button and pick a file first."
+                    documents.contextFor(doc, call.args.optString("query"))
+                }
                 else -> error("Unknown tool: ${call.name}")
+                }
             }
         }.fold(
             onSuccess = { ToolResult(call.name, true, it.take(6000)) },
@@ -269,11 +330,7 @@ class Tools(
         require(url.startsWith("http://") || url.startsWith("https://")) { "URL must start with http(s)://" }
         // The model does not get to poke localhost/LAN. Personal phone,
         // still no.
-        val host = URL(url).host.lowercase()
-        require(host != "localhost" && !host.endsWith(".local") &&
-            !Regex("^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|0\\.|\\[?::1)").containsMatchIn(host)) {
-            "Refusing to fetch local/private address: $host"
-        }
+        PluginRunner.requirePublicHost(url)
         return stripTags(httpGet(url)).replace(Regex("\\s+"), " ").trim().take(6000)
     }
 
