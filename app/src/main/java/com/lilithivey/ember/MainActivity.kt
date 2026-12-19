@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -70,16 +71,34 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
     val notice by vm.notice.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    var pendingDelete by remember { mutableStateOf<Chat?>(null) }
 
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(Unit) {
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        // Ask once per cold start only if not already granted. Nagging
+        // with a permission dialog is still nagging.
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    pendingDelete?.let { chat ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete chat?") },
+            text = { Text("\"${chat.title}\" goes away. No undo, no seance.") },
+            confirmButton = {
+                TextButton(onClick = { vm.deleteChat(chat); pendingDelete = null }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Keep") }
+            }
+        )
+    }
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -96,14 +115,14 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                 )
                 HorizontalDivider(color = Panel2)
                 LazyColumn(Modifier.weight(1f)) {
-                    items(chats) { chat ->
+                    items(chats, key = { it.id }) { chat ->
                         NavigationDrawerItem(
                             label = { Text(chat.title, maxLines = 1) },
                             selected = chat.id == current?.id,
                             onClick = { vm.openChat(chat); screen = Screen.CHAT; scope.launch { drawerState.close() } },
                             badge = {
                                 Icon(Icons.Filled.Delete, "Delete",
-                                    modifier = Modifier.clickable { vm.deleteChat(chat) })
+                                    modifier = Modifier.clickable { pendingDelete = chat })
                             }
                         )
                     }
@@ -154,8 +173,12 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                     }
                 }
                 notice?.let {
-                    Text(it, color = Amber, fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(it, color = Amber, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text("✕", color = Muted, fontSize = 14.sp,
+                            modifier = Modifier.clickable { vm.dismissNotice() }.padding(6.dp))
+                    }
                 }
                 when (screen) {
                     Screen.CHAT -> ChatScreen(vm, Modifier.weight(1f))
@@ -190,18 +213,33 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
     val current by vm.current.collectAsStateWithLifecycle()
     val streaming by vm.streaming.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
-    val toolCards by vm.toolCards.collectAsStateWithLifecycle()
-    var input by remember { mutableStateOf("") }
+    val allToolCards by vm.toolCards.collectAsStateWithLifecycle()
+    val streamingChatId by vm.streamingChatId.collectAsStateWithLifecycle()
+    val hasModel by vm.modelStore.hasModel.collectAsStateWithLifecycle()
+    var input by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val messages = current?.messages ?: emptyList()
+    // Cards/streaming belong to their chat, not whichever is open. (B8/B19)
+    val toolCards = allToolCards.filter { it.chatId == null || it.chatId == current?.id }
+    val showStreaming = streaming.isNotEmpty() && streamingChatId == current?.id
 
-    LaunchedEffect(messages.size, streaming.length) {
-        val count = messages.size + toolCards.size + if (streaming.isNotEmpty()) 1 else 0
+    LaunchedEffect(messages.size, toolCards.size, showStreaming) {
+        val count = messages.size + toolCards.size + if (showStreaming) 1 else 0
         if (count > 0) listState.animateScrollToItem(count - 1)
+    }
+    // Follow streaming only if already near the bottom; don't wrestle
+    // Amy's scroll position like it owes money. (P4)
+    LaunchedEffect(streaming.length) {
+        if (!showStreaming) return@LaunchedEffect
+        val info = listState.layoutInfo
+        val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+        if (lastVisible >= info.totalItemsCount - 2 && info.totalItemsCount > 0) {
+            listState.scrollToItem(info.totalItemsCount - 1)
+        }
     }
 
     Column(modifier) {
-        if (vm.modelStore.activeFile() == null) {
+        if (!hasModel) {
             Card(
                 Modifier.padding(16.dp).fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Panel2)
@@ -217,12 +255,12 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             }
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            items(messages) { msg -> MessageBubble(msg, vm) }
-            items(toolCards) { card -> ToolCardView(card) }
-            if (streaming.isNotEmpty()) {
+            items(messages, key = { it.ts.toString() + it.role + it.text.hashCode() }) { msg -> MessageBubble(msg, vm) }
+            items(toolCards, key = { it.name + it.output.hashCode() }) { card -> ToolCardView(card) }
+            if (showStreaming) {
                 item { MessageBubble(Message("assistant", streaming), vm, isStreaming = true) }
             }
-            if (busy && streaming.isEmpty()) {
+            if (busy && !showStreaming) {
                 item {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(color = Amber, modifier = Modifier.size(18.dp))
@@ -277,12 +315,15 @@ fun MessageBubble(msg: Message, vm: ChatViewModel, isStreaming: Boolean = false)
                 } else {
                     // Generative UI: text segments render as text, ui
                     // blocks render as actual components. Buttons talk back.
-                    UiProtocol.segments(if (isStreaming) hidePartialBlocks(msg.text) else msg.text).forEach { seg ->
+                    val segments = remember(msg.text, isStreaming) {
+                        UiProtocol.segments(if (isStreaming) hidePartialBlocks(msg.text) else msg.text)
+                    }
+                    segments.forEach { seg ->
                         when (seg) {
                             is UiProtocol.Segment.Text ->
                                 Text(seg.text, color = Bone, fontSize = 15.sp)
                             is UiProtocol.Segment.Ui ->
-                                seg.components.forEach { GeneratedComponent(it, vm) }
+                                seg.components.forEachIndexed { i, c -> key(i, c.toString()) { GeneratedComponent(c, vm) } }
                         }
                     }
                 }
@@ -316,6 +357,7 @@ fun ToolCardView(card: ToolCard) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
     val toolCards by vm.toolCards.collectAsStateWithLifecycle()
@@ -327,7 +369,7 @@ fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
         Text("Offline tools", color = Amber, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Text("Always available, tent or no tent.", color = Muted, fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.runTool("device_info", JSONObject()) }) { Text("Device info") }
             Button(onClick = { vm.runTool("datetime", JSONObject()) }) { Text("Date/time") }
             Button(onClick = { vm.runTool("note_list", JSONObject()) }) { Text("Notes") }
@@ -372,10 +414,12 @@ fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
 
 @Composable
 fun MemoryScreen(vm: ChatViewModel, modifier: Modifier) {
-    var selected by remember { mutableStateOf("SOUL.md") }
-    var text by remember(selected) { mutableStateOf(vm.persona.read(selected)) }
-    var search by remember { mutableStateOf("") }
+    var selected by rememberSaveable { mutableStateOf("SOUL.md") }
+    var text by rememberSaveable(selected) { mutableStateOf(vm.persona.read(selected)) }
+    var savedText by rememberSaveable(selected) { mutableStateOf(text) }
+    var search by rememberSaveable { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<String>>(emptyList()) }
+    val scope = rememberCoroutineScope()
 
     Column(modifier.padding(16.dp)) {
         Text("Memory & persona", color = Amber, fontWeight = FontWeight.Bold, fontSize = 18.sp)
@@ -386,7 +430,15 @@ fun MemoryScreen(vm: ChatViewModel, modifier: Modifier) {
             vm.persona.names().forEach { name ->
                 FilterChip(
                     selected = selected == name,
-                    onClick = { selected = name },
+                    // Autosave dirty edits on switch. Losing writing to a
+                    // tab tap is a special kind of theft. (B18)
+                    onClick = {
+                        if (text != savedText) {
+                            val old = selected; val body = text
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) { vm.persona.write(old, body) }
+                        }
+                        selected = name
+                    },
                     label = { Text(name) }
                 )
             }
@@ -395,17 +447,26 @@ fun MemoryScreen(vm: ChatViewModel, modifier: Modifier) {
             value = text, onValueChange = { text = it },
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
-        Button(onClick = { vm.persona.write(selected, text) }) { Text("Save $selected") }
+        Button(onClick = {
+            val body = text; savedText = body
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) { vm.persona.write(selected, body) }
+        }) { Text(if (text == savedText) "Saved $selected" else "Save $selected •") }
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(search, { search = it }, label = { Text("Search memory") },
                 modifier = Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { hits = vm.workspace.searchMemory(search, vm.persona) }) {
+            Button(onClick = {
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    hits = vm.workspace.searchMemory(search, vm.persona).take(20)
+                }
+            }) {
                 Text("Search")
             }
         }
-        hits.forEach { Text(it, color = Bone, fontSize = 13.sp) }
+        Column(Modifier.weight(0.5f).verticalScroll(rememberScrollState())) {
+            hits.forEach { Text(it, color = Bone, fontSize = 13.sp) }
+        }
     }
 }
 
@@ -415,7 +476,10 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
     val engineStatus by vm.engine.status.collectAsStateWithLifecycle()
     val progress by vm.modelStore.downloadProgress.collectAsStateWithLifecycle()
     val importProgress by vm.modelStore.importProgress.collectAsStateWithLifecycle()
-    val notice by vm.notice.collectAsStateWithLifecycle()
+    val statusLine by vm.modelStore.statusLineFlow.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    val downloading by vm.downloading.collectAsStateWithLifecycle()
+    val importing by vm.importing.collectAsStateWithLifecycle()
     var temperature by remember { mutableFloatStateOf(vm.engine.temperature) }
     var topK by remember { mutableFloatStateOf(vm.engine.topK.toFloat()) }
 
@@ -428,7 +492,7 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
         Spacer(Modifier.height(12.dp))
 
         Text("Model", color = Amber, fontWeight = FontWeight.Bold)
-        Text(vm.modelStore.statusLine(), color = Muted, fontSize = 13.sp)
+        Text(statusLine, color = Muted, fontSize = 13.sp)
         Text(engineStatus, color = Muted, fontSize = 13.sp)
         Text("Backend: $backend" + if (vm.engine.gpuPinnedToCpu()) " (GPU pinned to CPU for this OS build)" else "",
             color = Muted, fontSize = 13.sp)
@@ -443,19 +507,25 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
             Text("Importing model… ${(it * 100).toInt()}% — copying gigabytes, keep the app open.",
                 color = Muted, fontSize = 13.sp)
         }
-        notice?.let { Text(it, color = Amber, fontSize = 13.sp) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { vm.downloadModel() }, enabled = online) {
-                Text(if (online) "Download E2B (2.58 GB)" else "Download (offline — blocked)")
+            Button(onClick = { vm.downloadModel() },
+                enabled = online && !busy && !downloading && !importing) {
+                Text(when {
+                    downloading -> "Downloading…"
+                    online -> "Download E2B (2.58 GB)"
+                    else -> "Download (offline — blocked)"
+                })
             }
             Button(onClick = { importLauncher.launch(arrayOf("*/*")) },
-                enabled = importProgress == null) {
-                Text(if (importProgress == null) "Import .litertlm" else "Importing…")
+                enabled = !busy && !downloading && !importing) {
+                Text(if (importing) "Importing…" else "Import .litertlm")
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { vm.useStockModel() }) { Text("Use stock model") }
-            Button(onClick = { vm.engine.retestGpu() }) { Text("Retest GPU") }
+            Button(onClick = { vm.useStockModel() },
+                enabled = !busy && !downloading && !importing) { Text("Use stock model") }
+            Button(onClick = { vm.retestGpu() },
+                enabled = !busy && !downloading && !importing) { Text("Retest GPU") }
         }
 
         Spacer(Modifier.height(20.dp))
@@ -463,14 +533,16 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
         Text("Temperature: ${"%.2f".format(temperature)}", color = Muted, fontSize = 13.sp)
         Slider(
             value = temperature,
-            onValueChange = { temperature = it; vm.engine.temperature = it },
+            onValueChange = { temperature = it },
+            onValueChangeFinished = { vm.engine.temperature = temperature },
             valueRange = 0f..1.5f,
             colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber)
         )
         Text("Top-K: ${topK.toInt()}", color = Muted, fontSize = 13.sp)
         Slider(
             value = topK,
-            onValueChange = { topK = it; vm.engine.topK = it.toInt() },
+            onValueChange = { topK = it },
+            onValueChangeFinished = { vm.engine.topK = topK.toInt() },
             valueRange = 1f..100f,
             colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber)
         )
@@ -488,6 +560,7 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
 
 /** Renders one model-authored component. Unknown types render as nothing;
  *  E2B inventing component types is a when, not an if. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
     fun send(template: String, value: String = "") {
@@ -522,9 +595,19 @@ fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
             modifier = Modifier.fillMaxWidth()
         ) { Text(c.optString("label", "Button")) }
         "slider" -> {
-            var v by remember { mutableFloatStateOf(c.optDouble("value", 50.0).toFloat()) }
-            val min = c.optDouble("min", 0.0).toFloat()
-            val max = c.optDouble("max", 100.0).toFloat()
+            // Model-authored ranges are guilty until proven innocent:
+            // min>=max or NaN crashes Compose. Coerce, don't trust. (B10)
+            var rawMin = c.optDouble("min", 0.0).toFloat()
+            var rawMax = c.optDouble("max", 100.0).toFloat()
+            if (!rawMin.isFinite()) rawMin = 0f
+            if (!rawMax.isFinite() || rawMax <= rawMin) rawMax = rawMin + 1f
+            val min = rawMin; val max = rawMax
+            var v by remember {
+                mutableFloatStateOf(
+                    c.optDouble("value", 50.0).toFloat()
+                        .let { if (it.isFinite()) it else min }.coerceIn(min, max)
+                )
+            }
             Text("${c.optString("label", "Slider")}: ${v.toInt()}",
                 color = Muted, fontSize = 13.sp)
             Slider(value = v, onValueChange = { v = it }, valueRange = min..max,
@@ -558,14 +641,14 @@ fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
         }
         "list" -> {
             val items = c.optJSONArray("items")
-            if (items != null) for (i in 0 until items.length()) {
+            if (items != null) for (i in 0 until minOf(items.length(), 20)) {
                 Text("• ${items.optString(i)}", color = Bone, fontSize = 14.sp)
             }
         }
         "chips" -> {
             val items = c.optJSONArray("items")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (items != null) for (i in 0 until items.length()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (items != null) for (i in 0 until minOf(items.length(), 12)) {
                     val label = items.optString(i)
                     AssistChip(onClick = { send(c.optString("send", "{value}"), label) },
                         label = { Text(label) })
@@ -575,7 +658,7 @@ fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
         "progress" -> {
             Text(c.optString("label", "Progress"), color = Muted, fontSize = 13.sp)
             LinearProgressIndicator(
-                progress = { c.optDouble("value", 0.0).toFloat().coerceIn(0f, 1f) },
+                progress = { c.optDouble("value", 0.0).toFloat().let { if (it.isFinite()) it else 0f }.coerceIn(0f, 1f) },
                 color = Amber, modifier = Modifier.fillMaxWidth())
         }
     }

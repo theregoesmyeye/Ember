@@ -12,6 +12,7 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.SamplerConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,15 +57,23 @@ class LlmEngine(private val context: Context) {
     fun gpuPinnedToCpu(): Boolean =
         prefs.getString("gpu_disabled_fingerprint", null) == Build.FINGERPRINT
 
-    fun retestGpu() {
+    /** Suspend + locked: v1.6 closed the engine from the main thread,
+     *  mid-generation if Amy tapped at the wrong moment. Rude. */
+    suspend fun retestGpu() = mutex.withLock {
         prefs.edit().remove("gpu_disabled_fingerprint").apply()
-        closeLocked()
+        withContext(Dispatchers.IO) { closeLocked() }
         _status.value = "GPU pin cleared. Next message retries GPU."
+    }
+
+    suspend fun unload() = mutex.withLock {
+        withContext(Dispatchers.IO) { closeLocked() }
+        _status.value = "Model unloaded."
     }
 
     @OptIn(ExperimentalApi::class)
     private fun buildEngine(modelFile: File, gpu: Boolean): Engine {
-        if (gpu) ExperimentalFlags.enableSpeculativeDecoding = true
+        // Set both ways; v1.6 left it on for CPU forever after one GPU try.
+        ExperimentalFlags.enableSpeculativeDecoding = gpu
         val config = EngineConfig(
             modelPath = modelFile.absolutePath,
             backend = if (gpu) Backend.GPU() else Backend.CPU(),
@@ -82,7 +91,9 @@ class LlmEngine(private val context: Context) {
     }
 
     /** Loads (or reloads) the model. Throws with a readable reason. */
-    suspend fun ensureLoaded(modelFile: File): Unit = mutex.withLock {
+    suspend fun ensureLoaded(modelFile: File): Unit = mutex.withLock { ensureLoadedLocked(modelFile) }
+
+    private suspend fun ensureLoadedLocked(modelFile: File) {
         if (engine != null && loadedPath == modelFile.absolutePath) return
         withContext(Dispatchers.IO) {
             closeLocked()
@@ -95,9 +106,8 @@ class LlmEngine(private val context: Context) {
                     _backend.value = EngineBackend.GPU
                 } catch (t: Throwable) {
                     lastError = t
-                    // One GPU failure pins CPU for this build. Retest GPU
-                    // in Settings is the parole hearing.
-                    prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
+                    // Pin only if CPU then succeeds (below). A bad model
+                    // file failing on both must not pin CPU forever.
                     try { engine?.close() } catch (_: Throwable) {}
                     engine = null
                 }
@@ -106,6 +116,11 @@ class LlmEngine(private val context: Context) {
                 try {
                     engine = buildEngine(modelFile, gpu = false)
                     _backend.value = EngineBackend.CPU
+                    if (lastError != null) {
+                        // GPU failed, CPU works: pin. Retest GPU in
+                        // Settings is the parole hearing.
+                        prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
+                    }
                 } catch (t: Throwable) {
                     _status.value = "Model failed to load: ${t.message}"
                     throw IllegalStateException(
@@ -119,14 +134,42 @@ class LlmEngine(private val context: Context) {
     }
 
     /**
-     * One turn, streamed. A fresh Conversation per turn with the full
-     * assembled context as system instruction — E2B's window is small and
-     * stateless turns can't accumulate KV-cache weirdness. The cost is
-     * prefill each turn; context trimming keeps that sane.
+     * One turn, streamed. Whole generation holds the engine mutex (B3):
+     * import/retest/unload queue behind it instead of closing the model
+     * under a live reply. Fresh Conversation per turn — persistent KV
+     * reuse investigated for v1.7, deferred: system prompt changes every
+     * turn (time/connectivity/persona) and history is folded into the
+     * user prompt, so reuse needs an invalidation redesign, not a flag.
      */
     fun generate(modelFile: File, systemPrompt: String, userPrompt: String): Flow<String> = flow {
-        ensureLoaded(modelFile)
+        mutex.withLock {
+            ensureLoadedLocked(modelFile)
+            try {
+                streamOnce(systemPrompt, userPrompt) { emit(it) }
+            } catch (ce: CancellationException) {
+                throw ce // B4: cancellation is not a GPU failure. Ever.
+            } catch (t: Throwable) {
+                // Retry on CPU only if GPU died before emitting anything.
+                // Partial text + full retry = duplicated reply (v1.6).
+                if (_backend.value == EngineBackend.GPU && !emittedAny) {
+                    prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
+                    withContext(Dispatchers.IO) { closeLocked() }
+                    ensureLoadedLocked(modelFile)
+                    streamOnce(systemPrompt, userPrompt) { emit(it) }
+                } else throw t
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private var emittedAny = false
+
+    private suspend fun streamOnce(
+        systemPrompt: String,
+        userPrompt: String,
+        emit: suspend (String) -> Unit
+    ) {
         val eng = engine ?: error("Engine vanished. Rude.")
+        emittedAny = false
         var conversation: Conversation? = null
         try {
             conversation = eng.createConversation(
@@ -141,36 +184,20 @@ class LlmEngine(private val context: Context) {
                     .filterIsInstance<Content.Text>()
                     .joinToString("") { it.text }
                 if (text.isNotEmpty()) {
-                    // Some builds stream deltas, some cumulative. Normalize:
-                    // if it extends what we have, emit the suffix only.
                     val delta = if (text.startsWith(emitted)) text.removePrefix(emitted) else text
                     emitted += delta
-                    if (delta.isNotEmpty()) emit(delta)
+                    // Runaway cap: E2B monologuing until context fills is
+                    // not a personality, it's a denial of service.
+                    if (emitted.length > 16_000) throw OutputCapException()
+                    if (delta.isNotEmpty()) { emittedAny = true; emit(delta) }
                 }
             }
-        } catch (t: Throwable) {
-            if (_backend.value == EngineBackend.GPU) {
-                // Runtime GPU death: pin CPU, reload, retry once. The user
-                // sees a pause, not a crash. That's the whole trick.
-                prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
-                mutex.withLock { closeLocked() }
-                ensureLoaded(modelFile)
-                val cpu = engine ?: throw t
-                val conv = cpu.createConversation(
-                    ConversationConfig(
-                        systemInstruction = Contents.of(Content.Text(systemPrompt)),
-                        samplerConfig = SamplerConfig(topK = topK, topP = 0.95, temperature = temperature.toDouble())
-                    )
-                )
-                try {
-                    val resp = conv.sendMessage(userPrompt)
-                    emit(resp.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text })
-                } finally {
-                    try { conv.close() } catch (_: Throwable) {}
-                }
-            } else throw t
+        } catch (cap: OutputCapException) {
+            emit("\n[truncated — Ember would not stop talking]")
         } finally {
             try { conversation?.close() } catch (_: Throwable) {}
         }
-    }.flowOn(Dispatchers.IO)
+    }
+
+    private class OutputCapException : Exception()
 }

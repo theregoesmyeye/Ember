@@ -11,23 +11,11 @@ import org.json.JSONObject
  */
 object UiProtocol {
     fun instructions(): String = """
-        GENERATIVE UI: You can build interface, not just text. Emit a fenced block:
+        GENERATIVE UI: build interface, not just text. Emit:
         ```ui
-        {"components":[
-          {"type":"card","title":"Title","body":"text"},
-          {"type":"button","label":"Do it","send":"message sent as Amy when tapped"},
-          {"type":"button","label":"Search","tool":"web_search","args":{"query":"x"}},
-          {"type":"slider","label":"Heat","min":0,"max":100,"value":50,"send":"Heat is {value}"},
-          {"type":"toggle","label":"Enabled","value":true,"send":"Enabled: {value}"},
-          {"type":"input","label":"Name","placeholder":"type here","send":"Name: {value}"},
-          {"type":"list","items":["one","two"]},
-          {"type":"chips","items":["yes","no"],"send":"{value}"},
-          {"type":"progress","label":"Done","value":0.7},
-          {"type":"divider"},
-          {"type":"text","body":"plain text"}
-        ]}
+        {"components":[{"type":"card","title":"T","body":"text"},{"type":"button","label":"Do it","send":"sent as Amy when tapped"},{"type":"button","label":"Search","tool":"web_search","args":{"query":"x"}},{"type":"slider","label":"Heat","min":0,"max":100,"value":50,"send":"Heat is {value}"},{"type":"toggle","label":"On","value":true,"send":"On: {value}"},{"type":"input","label":"Name","send":"Name: {value}"},{"type":"list","items":["one","two"]},{"type":"chips","items":["yes","no"],"send":"{value}"},{"type":"progress","label":"Done","value":0.7},{"type":"divider"},{"type":"text","body":"plain"}]}
         ```
-        Use it when buttons, choices, sliders, or a card beat a paragraph: options, confirmations, settings, results. Keep it small — a few components. Text outside the block still shows. {value} in send is replaced with the slider/toggle/input/chip value.
+        Use for options/confirmations/settings/results. Few components. {value} = slider/toggle/input/chip value.
     """.trimIndent()
 
     /** Split a message into plain-text and ui-block segments, in order. */
@@ -44,8 +32,10 @@ object UiProtocol {
                 val arr = JSONObject(m.groupValues[1]).optJSONArray("components") ?: JSONArray()
                 (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
             }.getOrDefault(emptyList())
-            if (comps.isNotEmpty()) out.add(Segment.Ui(comps))
-            else out.add(Segment.Text(m.value))
+            // Malformed ui JSON renders as a placeholder, not raw JSON
+            // dumped on Amy like a debug log with ambitions.
+            if (comps.isNotEmpty()) out.add(Segment.Ui(comps.take(12)))
+            else out.add(Segment.Text("[interface failed to render]"))
             last = m.range.last + 1
         }
         if (last < text.length) {

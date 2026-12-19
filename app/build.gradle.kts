@@ -12,9 +12,10 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 7
-        versionName = "1.6"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        versionCode = 8
+        versionName = "1.7"
+        # Phone-only app. x86_64 emulator libs were half the APK wearing a trench coat.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     signingConfigs {
@@ -31,7 +32,12 @@ android {
     buildTypes {
         debug { signingConfig = signingConfigs.getByName("debugConfig") }
         release {
-            isMinifyEnabled = false
+            // Signed with the SAME debug keystore as debug builds, so
+            // release installs over the top. Signing continuity is the
+            // whole point; change this and updates break.
+            signingConfig = signingConfigs.getByName("debugConfig")
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

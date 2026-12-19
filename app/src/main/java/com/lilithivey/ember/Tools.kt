@@ -32,34 +32,39 @@ object ToolProtocol {
     )
 
     fun instructions(online: Boolean): String = """
-        TOOLS: When you need a tool, reply with ONLY a fenced block like:
+        TOOLS: need one? Reply ONLY:
         ```tool
-        {"tool": "note_add", "args": {"title": "x", "body": "y"}}
+        {"tool":"note_add","args":{"title":"x","body":"y"}}
         ```
-        One tool per reply. You will get the result back, then answer normally.
-        NEVER claim you searched, checked, or did anything until you have emitted the tool block and received its result. No result yet = not done yet. Saying "done the search" without the block is lying.
-        Offline tools (always available): note_add(title,body), note_list(), memory_search(query), memory_add(text), reminder_set(text, minutes_from_now), file_list(), file_read(path), device_info(), calculate(expression), datetime().
-        Online tools: web_search(query), web_fetch(url), weather(city).
-        CONNECTIVITY: You are currently ${if (online) "ONLINE. Online tools will work." else "OFFLINE. Online tools are BLOCKED by the app and will fail. Do not claim to browse, search, or check anything live. Say plainly that you're offline and offer what you can do locally."}
+        One per reply; result comes back, then answer. NEVER claim you searched/checked/did anything before the tool result exists. No result = not done.
+        Offline: note_add(title,body) note_list() memory_search(query) memory_add(text) reminder_set(text,minutes_from_now) file_list() file_read(path) device_info() calculate(expression) datetime().
+        Online: web_search(query) web_fetch(url) weather(city).
+        CONNECTIVITY: ${if (online) "ONLINE, online tools work." else "OFFLINE. Online tools are BLOCKED and will fail. Say so plainly, offer local alternatives. Never claim to browse."}
     """.trimIndent()
 
     fun parse(text: String): ToolCall? {
         val known = ONLINE_TOOLS + OFFLINE_TOOLS
-        // Format 1: the JSON block we actually asked for.
-        Regex("\\{.*?\\}", RegexOption.DOT_MATCHES_ALL).find(text)?.let { m ->
+        val trimmed = text.trim()
+        // Format 1: JSON, fenced or bare. The fence anchor makes the
+        // non-greedy match backtrack to the OUTER brace; v1.6 matched the
+        // first inner } and every tool with args silently died.
+        val jsonText = Regex("```tool\\s*(\\{.*\\})\\s*```", RegexOption.DOT_MATCHES_ALL)
+            .find(trimmed)?.groupValues?.get(1)
+            ?: trimmed.takeIf { it.startsWith("{") && it.endsWith("}") }
+        if (jsonText != null) {
             runCatching {
-                val obj = JSONObject(m.value)
+                val obj = JSONObject(jsonText)
                 val name = obj.optString("tool")
-                if (name in known) {
-                    return ToolCall(name, obj.optJSONObject("args") ?: JSONObject())
-                }
+                if (name in known) return ToolCall(name, obj.optJSONObject("args") ?: JSONObject())
             }
         }
-        // Format 2: what E2B actually emits when it feels creative —
-        // web_search(query="flat metal chastity cage cheap")
-        // Accept it. Arguing with a 2B model about syntax is a losing hobby.
-        val call = Regex("([a-z_]+)\\s*\\((.*)\\)", RegexOption.DOT_MATCHES_ALL).find(text)
-            ?: return null
+        // Format 2: function-call syntax E2B actually emits. ONLY when the
+        // reply is (mostly) just the call — v1.6 executed tool names
+        // mentioned in prose, which is how explanations become actions.
+        val callText = Regex("```tool\\s*(.*?)\\s*```", RegexOption.DOT_MATCHES_ALL)
+            .find(trimmed)?.groupValues?.get(1)?.trim() ?: trimmed
+        val call = Regex("^([a-z_]+)\\s*\\((.*)\\)\\s*$", RegexOption.DOT_MATCHES_ALL)
+            .find(callText) ?: return null
         val name = call.groupValues[1]
         if (name !in known) return null
         val args = JSONObject()
@@ -77,9 +82,8 @@ object ToolProtocol {
                 else args.put(it.groupValues[1], v.toLong())
             }
         }
-        // Bare positional string: web_search("query")
         if (args.length() == 0) {
-            Regex(""""([^"]+)"""").find(argText)?.let { m ->
+            Regex("\"([^\"]+)\"").find(argText)?.let { m ->
                 val key = when (name) {
                     "web_search", "memory_search" -> "query"
                     "web_fetch" -> "url"
@@ -102,7 +106,9 @@ class Tools(
     private val persona: PersonaStore,
     private val connectivity: Connectivity
 ) {
-    suspend fun execute(call: ToolCall): ToolResult {
+    suspend fun execute(call: ToolCall): ToolResult = withContext(Dispatchers.IO) { executeIo(call) }
+
+    private suspend fun executeIo(call: ToolCall): ToolResult {
         // The gate. Not a suggestion, not a vibe — a gate.
         if (call.name in ToolProtocol.ONLINE_TOOLS && !connectivity.currentlyOnline()) {
             return ToolResult(
@@ -116,7 +122,7 @@ class Tools(
                 "note_list" -> workspace.listNotes().joinToString("\n") { it.name }.ifBlank { "No notes yet." }
                 "memory_search" -> workspace.searchMemory(call.args.optString("query"), persona)
                     .joinToString("\n").ifBlank { "No memory hits." }
-                "memory_add" -> { persona.appendMemory(call.args.optString("text")); "Remembered." }
+                "memory_add" -> { val tx = call.args.optString("text").trim(); require(tx.isNotBlank()) { "Nothing to remember" }; persona.appendMemory(tx); "Remembered." }
                 "reminder_set" -> setReminder(call.args.optString("text"), call.args.optLong("minutes_from_now", 60))
                 "file_list" -> workspace.listFiles().joinToString("\n") {
                     it.path.removePrefix(workspace.dir.path + "/")
@@ -141,7 +147,7 @@ class Tools(
         val level = battery?.let {
             val l = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val s = it.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-            if (l >= 0) "${l * 100 / s}%" else "unknown"
+            if (l >= 0 && s > 0) "${l * 100 / s}%" else "unknown"
         } ?: "unknown"
         return "Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}, battery $level, online=${connectivity.currentlyOnline()}"
     }
@@ -166,7 +172,7 @@ class Tools(
             while (peek() == "*" || peek() == "/") {
                 val op = tokens[pos++]
                 val rhs = parseFactor()
-                v = if (op == "*") v * rhs else v / rhs
+                v = if (op == "*") v * rhs else { require(rhs != 0.0) { "Division by zero" }; v / rhs }
             }
             return v
         }
@@ -179,21 +185,31 @@ class Tools(
     }
 
     private fun calculate(expr: String): Double {
-        val tokens = Regex("\\d+\\.?\\d*|[+\\-*/()]").findAll(expr).map { it.value }.toList()
-        return CalcParser(tokens).parseExpr()
+        val cleaned = expr.trim()
+        require(cleaned.isNotEmpty()) { "Empty expression" }
+        val tokens = Regex("\\d+\\.?\\d*|[+\\-*/()^]").findAll(cleaned).map { it.value }.toList()
+        // Trailing garbage is an error, not a rounding suggestion.
+        require(tokens.joinToString("") == cleaned.replace(" ", "")) { "Unrecognized characters in: $expr" }
+        val parser = CalcParser(tokens)
+        val v = parser.parseExpr()
+        require(parser.atEnd()) { "Trailing garbage in: $expr" }
+        require(v.isFinite()) { "Result is not finite" }
+        return v
     }
 
     private fun setReminder(text: String, minutes: Long): String {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, ReminderReceiver::class.java).putExtra("text", text)
-        val pi = PendingIntent.getBroadcast(
-            context, text.hashCode(), intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        require(text.isNotBlank()) { "Reminder text is blank" }
+        require(minutes in 1..(60L * 24 * 365)) { "Minutes must be 1..525600, got $minutes" }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return "Reminder NOT set: notification permission is denied, it would never show."
         val at = System.currentTimeMillis() + minutes * 60_000
-        // Inexact on purpose: exact-alarm permission is a whole saga and a
-        // reminder that's 2 minutes late beats one that never fires.
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        // Unique id per reminder. hashCode(text) meant two "call mom"
+        // reminders ate each other. Persisted so reboot isn't amnesia.
+        val id = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        ReminderStore.add(context, id, at, text)
+        scheduleReminder(context, id, at, text)
         return "Reminder set for ${SimpleDateFormat("h:mm a", Locale.US).format(Date(at))}: $text"
     }
 
@@ -201,8 +217,22 @@ class Tools(
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 20_000
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Ember/1.0")
-        conn.inputStream.bufferedReader().use { it.readText() }
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Ember/1.7")
+        val code = conn.responseCode
+        require(code in 200..299) { "HTTP $code for $url" }
+        // Capped streamed read. Whole-page readText is how a 40 MB page
+        // becomes a very brief, very final memory spike.
+        conn.inputStream.bufferedReader().use { r ->
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            while (sb.length < 512_000) {
+                val n = r.read(buf)
+                if (n < 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
     }
 
     private suspend fun webSearch(query: String): String {
@@ -214,7 +244,11 @@ class Tools(
             RegexOption.DOT_MATCHES_ALL
         ).findAll(html).take(8).map { m ->
             val title = stripTags(m.groupValues[2])
-            val href = m.groupValues[1].replace("&amp;", "&")
+            var href = m.groupValues[1].replace("&amp;", "&")
+            // DDG wraps results in a redirect; unwrap uddg= to the real URL.
+            Regex("[?&]uddg=([^&]+)").find(href)?.let {
+                href = java.net.URLDecoder.decode(it.groupValues[1], "UTF-8")
+            }
             "- $title\n  $href"
         }.toList()
         return if (results.isEmpty()) "No results parsed (DDG may have changed its HTML again)."
@@ -223,6 +257,13 @@ class Tools(
 
     private suspend fun webFetch(url: String): String {
         require(url.startsWith("http://") || url.startsWith("https://")) { "URL must start with http(s)://" }
+        // The model does not get to poke localhost/LAN. Personal phone,
+        // still no.
+        val host = URL(url).host.lowercase()
+        require(host != "localhost" && !host.endsWith(".local") &&
+            !Regex("^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|0\\.|\\[?::1)").containsMatchIn(host)) {
+            "Refusing to fetch local/private address: $host"
+        }
         return stripTags(httpGet(url)).replace(Regex("\\s+"), " ").trim().take(6000)
     }
 
@@ -248,7 +289,7 @@ class Tools(
         for (i in 0 until daily.getJSONArray("time").length()) {
             sb.append("\n${daily.getJSONArray("time").getString(i)}: " +
                 "${daily.getJSONArray("temperature_2m_min").getDouble(i)}–${daily.getJSONArray("temperature_2m_max").getDouble(i)}°F, " +
-                "precip ${daily.getJSONArray("precipitation_probability_max").optInt(i)}%")
+                "precip ${daily.getJSONArray("precipitation_probability_max").let { a -> if (a.isNull(i)) "?" else a.optInt(i).toString() }}%")
         }
         return sb.toString()
     }
@@ -261,9 +302,49 @@ class Tools(
         .replace("&quot;", "\"").replace("&#x27;", "'").replace("&nbsp;", " ")
 }
 
+/** Persisted reminders, because reboot shouldn't be a memory wipe. */
+object ReminderStore {
+    private fun prefs(c: Context) = c.getSharedPreferences("reminders", Context.MODE_PRIVATE)
+    fun add(c: Context, id: Int, at: Long, text: String) {
+        val arr = org.json.JSONArray(prefs(c).getString("list", "[]"))
+        arr.put(JSONObject().put("id", id).put("at", at).put("text", text))
+        prefs(c).edit().putString("list", arr.toString()).apply()
+    }
+    fun remove(c: Context, id: Int) {
+        val arr = org.json.JSONArray(prefs(c).getString("list", "[]"))
+        val out = org.json.JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optInt("id") != id) out.put(o)
+        }
+        prefs(c).edit().putString("list", out.toString()).apply()
+    }
+    fun all(c: Context): List<Triple<Int, Long, String>> {
+        val arr = org.json.JSONArray(prefs(c).getString("list", "[]"))
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let { Triple(it.optInt("id"), it.optLong("at"), it.optString("text")) }
+        }
+    }
+}
+
+fun scheduleReminder(context: Context, id: Int, at: Long, text: String) {
+    val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val intent = Intent(context, ReminderReceiver::class.java)
+        .putExtra("text", text).putExtra("id", id)
+    val pi = PendingIntent.getBroadcast(
+        context, id, intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    // Inexact on purpose: exact-alarm permission is a whole saga and a
+    // reminder that's 2 minutes late beats one that never fires.
+    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+}
+
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val text = intent.getStringExtra("text") ?: "Reminder"
+        val id = intent.getIntExtra("id", text.hashCode())
+        ReminderStore.remove(context, id)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel("reminders", "Reminders", NotificationManager.IMPORTANCE_HIGH)
@@ -274,6 +355,18 @@ class ReminderReceiver : BroadcastReceiver() {
             .setContentText(text)
             .setAutoCancel(true)
             .build()
-        nm.notify(text.hashCode(), notification)
+        nm.notify(id, notification)
+    }
+}
+
+/** Re-arm future reminders after reboot; drop the expired ones quietly. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val now = System.currentTimeMillis()
+        ReminderStore.all(context).forEach { (id, at, text) ->
+            if (at > now) scheduleReminder(context, id, at, text)
+            else ReminderStore.remove(context, id)
+        }
     }
 }

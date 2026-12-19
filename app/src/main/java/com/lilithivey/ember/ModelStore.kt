@@ -43,14 +43,40 @@ class ModelStore(private val context: Context) {
 
     var useImported: Boolean
         get() = prefs.getBoolean("use_imported", false)
-        set(v) = prefs.edit().putBoolean("use_imported", v).apply()
+        set(v) { prefs.edit().putBoolean("use_imported", v).apply(); refreshStatus() }
+
+    // Status as a flow: composition should not stat files for fun (P5).
+    private val _statusLine = MutableStateFlow("")
+    val statusLineFlow: StateFlow<String> = _statusLine.asStateFlow()
+    private val _hasModel = MutableStateFlow(false)
+    val hasModel: StateFlow<Boolean> = _hasModel.asStateFlow()
+
+    init { refreshStatus() }
+
+    fun refreshStatus() {
+        _statusLine.value = statusLine()
+        _hasModel.value = activeFile() != null
+    }
 
     fun activeFile(): File? = when {
+        // Imported only when explicitly chosen AND validated. v1.6 fell
+        // back to a known-bad import and called it "stock". It was not.
         useImported && importedFile.exists() -> importedFile
         stockFile.exists() -> stockFile
-        importedFile.exists() -> importedFile
         else -> null
     }
+
+    val pendingImportFile: File get() = File(context.filesDir, "$IMPORTED_FILE_NAME.pending")
+
+    /** Promote a validated pending import into the import slot. */
+    fun promotePendingImport(): File {
+        if (importedFile.exists()) importedFile.delete()
+        check(pendingImportFile.renameTo(importedFile)) { "Could not finalize import" }
+        refreshStatus()
+        return importedFile
+    }
+
+    fun discardPendingImport() { runCatching { pendingImportFile.delete() } }
 
     fun statusLine(): String {
         val stock = if (stockFile.exists()) "E2B downloaded (${gb(stockFile)})" else "E2B not downloaded"
@@ -64,17 +90,26 @@ class ModelStore(private val context: Context) {
     suspend fun downloadStock(): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val part = File(context.filesDir, "$MODEL_FILE_NAME.part")
+            var existing = if (part.exists()) part.length() else 0L
+            // A partial bigger than the model is not a partial, it's soup.
+            if (existing > 3_200_000_000L) { part.delete(); existing = 0 }
             val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
             conn.connectTimeout = 30_000
             conn.readTimeout = 60_000
-            // Resume if a previous attempt died. 2.58 GB on tent Wi-Fi is a
-            // saga; nobody should have to start it over.
-            val existing = if (part.exists()) part.length() else 0L
+            conn.instanceFollowRedirects = true
             if (existing > 0) conn.setRequestProperty("Range", "bytes=$existing-")
             conn.connect()
+            val code = conn.responseCode
+            // Resume only on 206. A 200 means the server ignored Range and
+            // is sending the whole file; appending it to the partial made
+            // a corrupt 5 GB "model" in v1.6. Restart instead.
+            val resuming = existing > 0 && code == 206
+            require(code == 200 || code == 206) { "Download HTTP $code" }
+            if (existing > 0 && !resuming) existing = 0
             val total = (conn.contentLengthLong.takeIf { it > 0 } ?: 0L) + existing
+            var lastPct = -1
             conn.inputStream.use { input ->
-                java.io.FileOutputStream(part, existing > 0).use { out ->
+                java.io.FileOutputStream(part, resuming).use { out ->
                     val buf = ByteArray(256 * 1024)
                     var done = existing
                     while (true) {
@@ -82,21 +117,34 @@ class ModelStore(private val context: Context) {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (total > 0) _downloadProgress.value = done.toFloat() / total
+                        if (total > 0) {
+                            val pct = (done * 100 / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) { // P7: 1% steps, not 10k updates
+                                lastPct = pct
+                                _downloadProgress.value = pct / 100f
+                            }
+                        }
                     }
                 }
             }
-            check(part.length() > 50_000_000) { "Download too small (${part.length()} bytes); not a model." }
+            // Verify size: against Content-Length when known, else against
+            // the known ~2.58 GB with tolerance. ">50 MB" accepted truncated
+            // downloads and error pages alike. Generous, not correct.
+            if (total > 0) check(part.length() == total) {
+                "Download truncated: ${part.length()} of $total bytes. Resume will retry."
+            } else check(part.length() in 2_300_000_000L..2_900_000_000L) {
+                "Download size ${part.length()} is not the E2B model."
+            }
             if (stockFile.exists()) stockFile.delete()
             check(part.renameTo(stockFile)) { "Could not finalize model file" }
-            _downloadProgress.value = null
+            refreshStatus()
             stockFile
-        }.onFailure { _downloadProgress.value = null }
+        }.also { _downloadProgress.value = null }
     }
 
     suspend fun importModel(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val tmp = File(context.filesDir, "$IMPORTED_FILE_NAME.tmp")
+            val tmp = pendingImportFile // validated before promotion (B6)
             if (tmp.exists()) tmp.delete()
             // Ask the picker how big this thing is so progress is real.
             var total = 0L
@@ -105,6 +153,7 @@ class ModelStore(private val context: Context) {
                 if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) total = c.getLong(idx)
             }
             _importProgress.value = 0f
+            var lastPct = -1
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tmp.outputStream().use { out ->
                     val buf = ByteArray(1024 * 1024)
@@ -114,15 +163,17 @@ class ModelStore(private val context: Context) {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (total > 0) _importProgress.value = done.toFloat() / total
+                        if (total > 0) {
+                            val pct = (done * 100 / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) { lastPct = pct; _importProgress.value = pct / 100f }
+                        }
                     }
                 }
             } ?: error("Could not open picked file")
             // Under 50 MB is not a language model, it's a screensaver.
             check(tmp.length() > 50_000_000) { "File too small to be a model (${tmp.length()} bytes)" }
-            if (importedFile.exists()) importedFile.delete()
-            check(tmp.renameTo(importedFile)) { "Could not finalize import" }
-            importedFile
+            if (total > 0) check(tmp.length() == total) { "Import truncated: ${tmp.length()} of $total bytes" }
+            tmp // pending; VM validates load, then promotes or discards
         }.also { _importProgress.value = null }
     }
 }

@@ -24,8 +24,9 @@ class Connectivity(context: Context) {
         override fun onAvailable(network: Network) { _online.value = currentlyOnline() }
         override fun onLost(network: Network) { _online.value = currentlyOnline() }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            _online.value = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            // Recompute from the ACTIVE network. Any-network caps made
+            // the badge lie whenever Wi-Fi and cellular disagreed.
+            _online.value = currentlyOnline()
         }
     }
 
@@ -35,6 +36,8 @@ class Connectivity(context: Context) {
             .build()
         cm.registerNetworkCallback(request, callback)
     }
+
+    fun close() { runCatching { cm.unregisterNetworkCallback(callback) } }
 
     fun currentlyOnline(): Boolean {
         val network = cm.activeNetwork ?: return false
