@@ -32,7 +32,24 @@ object ContextAssembler {
         """.trimIndent()
     }
 
-    private val blockRegex = Regex("```(ui|tool).*?```", RegexOption.DOT_MATCHES_ALL)
+    private val blockRegex = Regex("```(ui|tool)(.*?)```", RegexOption.DOT_MATCHES_ALL)
+
+    /** Raw ui/tool JSON in history teaches E2B to re-emit the whole
+     *  interface after Amy already answered it (Dec 19 chicken incident).
+     *  Replace with a short placeholder carrying title/labels only. */
+    private fun stripBlocks(text: String): String = blockRegex.replace(text) { m ->
+        if (m.groupValues[1] == "tool") return@replace "[tool call]"
+        val body = m.groupValues[2]
+        val title = Regex("\"title\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+        val labels = Regex("\"label\"\\s*:\\s*\"([^\"]+)\"").findAll(body)
+            .map { it.groupValues[1] }.take(6).toList()
+        buildString {
+            append("[interface")
+            if (title != null) append(": $title")
+            if (labels.isNotEmpty()) append(" — options: ${labels.joinToString(", ")}")
+            append("]")
+        }
+    }
 
     /** History folded into the user turn; last 8 messages, blocks stripped.
      *  [history] must NOT include the new message — v1.6 sent it twice and
@@ -42,7 +59,7 @@ object ContextAssembler {
         if (recent.isEmpty()) return newMessage
         val sb = StringBuilder("Conversation so far:\n")
         recent.forEach {
-            val clean = blockRegex.replace(it.text, "[interface]").trim().take(400)
+            val clean = stripBlocks(it.text).trim().take(400)
             sb.append("${if (it.role == "user") "Amy" else "Ember"}: $clean\n")
         }
         sb.append("\nAmy: $newMessage\nEmber:")

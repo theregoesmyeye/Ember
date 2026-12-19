@@ -15,7 +15,7 @@ object UiProtocol {
         ```ui
         {"components":[{"type":"card","title":"T","body":"text"},{"type":"button","label":"Do it","send":"sent as Amy when tapped"},{"type":"button","label":"Search","tool":"web_search","args":{"query":"x"}},{"type":"slider","label":"Heat","min":0,"max":100,"value":50,"send":"Heat is {value}"},{"type":"toggle","label":"On","value":true,"send":"On: {value}"},{"type":"input","label":"Name","send":"Name: {value}"},{"type":"list","items":["one","two"]},{"type":"chips","items":["yes","no"],"send":"{value}"},{"type":"progress","label":"Done","value":0.7},{"type":"divider"},{"type":"text","body":"plain"}]}
         ```
-        Use for options/confirmations/settings/results. Few components. {value} = slider/toggle/input/chip value.
+        Use for options/confirmations/settings/results. Few components. {value} = slider/toggle/input/chip value. NEVER re-emit an interface Amy already answered; acknowledge her choice in text instead.
     """.trimIndent()
 
     /** Split a message into plain-text and ui-block segments, in order. */
