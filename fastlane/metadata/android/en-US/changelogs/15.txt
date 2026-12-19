@@ -1,0 +1,1 @@
+v2.1.1 crash fix: background download notification channel was never created, crashing onboarding when a download started. Channel created first; download failures now report FAILED instead of crashing the app.

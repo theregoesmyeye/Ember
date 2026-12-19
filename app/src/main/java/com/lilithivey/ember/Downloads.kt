@@ -277,7 +277,37 @@ class DownloadService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // Channel first, always. A foreground notification posted to a
+        // channel that does not exist is a fatal "bad notification"
+        // crash, and onboarding found that out the hard way.
+        runCatching { notificationManager() }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // A download failing must never take the app down with it.
+        // Worst case: FAILED state, service stops, user retries.
+        return runCatching { handleStart(intent) }
+            .getOrElse { e ->
+                val id = intent?.getStringExtra(EXTRA_ID)
+                if (id != null) {
+                    val spec = specs.remove(id)
+                    jobs.remove(id)?.cancel()
+                    DownloadCenter.put(DownloadState(id,
+                        spec?.title ?: "Download",
+                        spec?.kind ?: DownloadKind.MODEL,
+                        DownloadStatus.FAILED,
+                        message = "Download could not start: ${e.message}",
+                        meta = spec?.meta ?: ""))
+                }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf()
+                START_NOT_STICKY
+            }
+    }
+
+    private fun handleStart(intent: Intent?): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 val id = intent.getStringExtra(EXTRA_ID) ?: return START_NOT_STICKY
@@ -293,7 +323,11 @@ class DownloadService : Service() {
                 stopIfIdle()
             }
             ACTION_START -> {
-                val spec = specFrom(intent) ?: return START_NOT_STICKY
+                val spec = specFrom(intent) ?: run {
+                    // Started as FGS but nothing to do: stop, or Android
+                    // kills us for not showing a notification in time.
+                    stopSelf(); return START_NOT_STICKY
+                }
                 if (jobs[spec.id]?.isActive == true) return START_NOT_STICKY
                 specs[spec.id] = spec
                 // Foreground immediately, before any network. Android
@@ -419,8 +453,9 @@ class DownloadService : Service() {
             )
         }
 
-    private fun progressNotification(spec: DownloadSpec, pct: Int) =
-        NotificationCompat.Builder(this, CHANNEL)
+    private fun progressNotification(spec: DownloadSpec, pct: Int): android.app.Notification {
+        notificationManager() // channel must exist before posting. See onCreate.
+        return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(spec.title)
             .setContentText("Downloading… $pct%")
@@ -430,6 +465,7 @@ class DownloadService : Service() {
             .setContentIntent(openAppIntent())
             .addAction(0, "Cancel", cancelIntent(spec.id))
             .build()
+    }
 
     private fun startForegroundCompat(spec: DownloadSpec, pct: Int) {
         val notification = progressNotification(spec, pct)
@@ -452,6 +488,7 @@ class DownloadService : Service() {
 
     private fun notifyDone(spec: DownloadSpec, title: String, text: String,
                            contentIntent: PendingIntent?) {
+        notificationManager()
         val notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
