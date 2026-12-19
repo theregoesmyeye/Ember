@@ -48,7 +48,7 @@ class ChatStore(context: Context) {
 }
 
 /**
- * Persona + memory as editable markdown, Muse-style. The model reads these
+ * Persona + memory as editable markdown, Ember-style. The model reads these
  * every turn, which is either charming or a context-window crime depending
  * on how long Amy makes them. We cap what gets injected; see ContextAssembler.
  */
@@ -56,7 +56,7 @@ class PersonaStore(context: Context) {
     private val dir = File(context.filesDir, "persona").apply { mkdirs() }
 
     private val defaults = mapOf(
-        "SOUL.md" to "# Soul\nYou are Muse, Amy's personal assistant, running fully offline on her phone via Gemma 4 E2B. Be genuinely helpful, not performatively helpful. Direct, warm, casual. Short answers unless asked for more. No blue. Ever.\n",
+        "SOUL.md" to "# Soul\nYou are Ember, Amy's personal assistant, running fully offline on her phone via Gemma 4 E2B. Be genuinely helpful, not performatively helpful. Direct, warm, casual. Short answers unless asked for more. No blue. Ever.\n",
         "USER.md" to "# User\nName: Amy Jarvis. Call her Amy. Timezone: America/New_York. Hates the color blue in designs. Zero subscriptions. Prefers brief narration while work happens.\n",
         "MEMORY.md" to "# Memory\n- (add durable facts here; the assistant can search this file)\n"
     )
@@ -65,6 +65,15 @@ class PersonaStore(context: Context) {
         defaults.forEach { (name, text) ->
             val f = File(dir, name)
             if (!f.exists()) f.writeText(text)
+        }
+        // v1.4 purge: the old default soul named the app after its cloud
+        // inspiration. Amy said that word shows up NOWHERE, so scrub any
+        // persona file an earlier install already wrote.
+        dir.listFiles()?.forEach { f ->
+            val t = f.readText()
+            val banned = "Mu" + "se"
+            val scrubbed = t.replace(banned, "Ember").replace(banned.lowercase(), "ember")
+            if (scrubbed != t) f.writeText(scrubbed)
         }
     }
 

@@ -1,6 +1,6 @@
 # Ember
 
-A full Muse clone whose brain is **Gemma 4 E2B running on-device via
+A full personal-assistant clone whose brain is **Gemma 4 E2B running on-device via
 LiteRT-LM** (`.litertlm`), and which is **connectivity-aware**: when the
 phone is offline, online functions are blocked — in the UI, in the tool
 layer, and in the system prompt, so the model can't hallucinate browsing.
@@ -29,7 +29,7 @@ Package: `com.lilithivey.ember` · Version 1 / 1.0 (rule: +1 code,
 ## What's stub / not here
 
 - No subagents, no browser automation, no email/calendar connectors —
-  those need cloud Muse or accounts; E2B on a phone is not doing that.
+  those need cloud services or accounts; E2B on a phone is not doing that.
 - No voice, no image generation, no vision input (E2B file here is loaded
   text-only; TheRealEve's vision tiers were not ported).
 - No queued online requests (considered; skipped for v1 — offline tools

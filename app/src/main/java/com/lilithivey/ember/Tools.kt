@@ -37,18 +37,62 @@ object ToolProtocol {
         {"tool": "note_add", "args": {"title": "x", "body": "y"}}
         ```
         One tool per reply. You will get the result back, then answer normally.
+        NEVER claim you searched, checked, or did anything until you have emitted the tool block and received its result. No result yet = not done yet. Saying "done the search" without the block is lying.
         Offline tools (always available): note_add(title,body), note_list(), memory_search(query), memory_add(text), reminder_set(text, minutes_from_now), file_list(), file_read(path), device_info(), calculate(expression), datetime().
         Online tools: web_search(query), web_fetch(url), weather(city).
         CONNECTIVITY: You are currently ${if (online) "ONLINE. Online tools will work." else "OFFLINE. Online tools are BLOCKED by the app and will fail. Do not claim to browse, search, or check anything live. Say plainly that you're offline and offer what you can do locally."}
     """.trimIndent()
 
     fun parse(text: String): ToolCall? {
-        val match = Regex("```tool\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).find(text)
+        val known = ONLINE_TOOLS + OFFLINE_TOOLS
+        // Format 1: the JSON block we actually asked for.
+        Regex("\\{.*?\\}", RegexOption.DOT_MATCHES_ALL).find(text)?.let { m ->
+            runCatching {
+                val obj = JSONObject(m.value)
+                val name = obj.optString("tool")
+                if (name in known) {
+                    return ToolCall(name, obj.optJSONObject("args") ?: JSONObject())
+                }
+            }
+        }
+        // Format 2: what E2B actually emits when it feels creative —
+        // web_search(query="flat metal chastity cage cheap")
+        // Accept it. Arguing with a 2B model about syntax is a losing hobby.
+        val call = Regex("([a-z_]+)\\s*\\((.*)\\)", RegexOption.DOT_MATCHES_ALL).find(text)
             ?: return null
-        return runCatching {
-            val obj = JSONObject(match.groupValues[1])
-            ToolCall(obj.getString("tool"), obj.optJSONObject("args") ?: JSONObject())
-        }.getOrNull()
+        val name = call.groupValues[1]
+        if (name !in known) return null
+        val args = JSONObject()
+        val argText = call.groupValues[2]
+        Regex("""(\w+)\s*=\s*"([^"]*)"""").findAll(argText).forEach {
+            args.put(it.groupValues[1], it.groupValues[2])
+        }
+        Regex("""(\w+)\s*=\s*'([^']*)'""").findAll(argText).forEach {
+            if (!args.has(it.groupValues[1])) args.put(it.groupValues[1], it.groupValues[2])
+        }
+        Regex("""(\w+)\s*=\s*(-?\d+(?:\.\d+)?)""").findAll(argText).forEach {
+            if (!args.has(it.groupValues[1])) {
+                val v = it.groupValues[2]
+                if (v.contains('.')) args.put(it.groupValues[1], v.toDouble())
+                else args.put(it.groupValues[1], v.toLong())
+            }
+        }
+        // Bare positional string: web_search("query")
+        if (args.length() == 0) {
+            Regex(""""([^"]+)"""").find(argText)?.let { m ->
+                val key = when (name) {
+                    "web_search", "memory_search" -> "query"
+                    "web_fetch" -> "url"
+                    "weather" -> "city"
+                    "calculate" -> "expression"
+                    "file_read" -> "path"
+                    "memory_add", "reminder_set" -> "text"
+                    else -> "query"
+                }
+                args.put(key, m.groupValues[1])
+            }
+        }
+        return ToolCall(name, args)
     }
 }
 

@@ -92,7 +92,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                     label = { Text("New chat") },
                     icon = { Icon(Icons.Filled.Add, null) },
                     selected = false,
-                    onClick = { vm.newChat(); screen = Screen.CHAT }
+                    onClick = { vm.newChat(); screen = Screen.CHAT; scope.launch { drawerState.close() } }
                 )
                 HorizontalDivider(color = Panel2)
                 LazyColumn(Modifier.weight(1f)) {
@@ -100,7 +100,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                         NavigationDrawerItem(
                             label = { Text(chat.title, maxLines = 1) },
                             selected = chat.id == current?.id,
-                            onClick = { vm.openChat(chat); screen = Screen.CHAT },
+                            onClick = { vm.openChat(chat); screen = Screen.CHAT; scope.launch { drawerState.close() } },
                             badge = {
                                 Icon(Icons.Filled.Delete, "Delete",
                                     modifier = Modifier.clickable { vm.deleteChat(chat) })
@@ -118,7 +118,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                         label = { Text(labelIcon.first) },
                         icon = { Icon(labelIcon.second, null) },
                         selected = screen == target,
-                        onClick = { screen = target }
+                        onClick = { screen = target; scope.launch { drawerState.close() } }
                     )
                 }
             }
@@ -138,7 +138,7 @@ fun AppRoot(vm: ChatViewModel = viewModel()) {
                 )
             }
         ) { padding ->
-            Column(Modifier.padding(padding).fillMaxSize()) {
+            Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
                 if (!online) {
                     // The banner Amy asked for: offline is a state, not a surprise.
                     Row(
@@ -239,7 +239,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             OutlinedTextField(
                 value = input, onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Message Muse…") },
+                placeholder = { Text("Message Ember…") },
                 maxLines = 5
             )
             Spacer(Modifier.width(8.dp))
@@ -269,7 +269,7 @@ fun MessageBubble(msg: Message) {
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
             Column(Modifier.padding(12.dp)) {
-                Text(if (isUser) "Amy" else "Muse",
+                Text(if (isUser) "Amy" else "Ember",
                     color = if (isUser) Amber else Blood,
                     fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text(msg.text, color = Bone, fontSize = 15.sp)
