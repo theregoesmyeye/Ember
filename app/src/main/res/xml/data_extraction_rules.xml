@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="gemma-4-E2B-it.litertlm" />
+        <exclude domain="file" path="imported-model.litertlm" />
+    </cloud-backup>
+</data-extraction-rules>
