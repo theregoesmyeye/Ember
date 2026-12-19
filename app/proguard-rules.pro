@@ -7,3 +7,4 @@
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class com.lilithivey.ember.EmberNotificationListener { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**
+-keep class com.lilithivey.ember.DownloadService { *; }

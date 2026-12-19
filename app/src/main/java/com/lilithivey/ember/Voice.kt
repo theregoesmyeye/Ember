@@ -9,14 +9,10 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Voice in: push-to-talk recording, transcribed on-device by Whisper
@@ -81,54 +77,13 @@ class VoiceStore(private val context: Context) {
     private val _downloading = MutableStateFlow<WhisperModel?>(null)
     val downloading: StateFlow<WhisperModel?> = _downloading.asStateFlow()
 
-    /** Download the trio with progress. .part + rename, size sanity,
-     *  same manners as the big model download. */
-    suspend fun download(model: WhisperModel): Result<Unit> = withContext(Dispatchers.IO) {
-        if (_downloading.value != null) return@withContext Result.failure(
-            IllegalStateException("A Whisper download is already running.")
-        )
+    // Downloading itself lives in the foreground service now
+    // (Downloads.kt); the store just mirrors its state for the UI.
+    internal fun setDownloadState(model: WhisperModel?, progress: Float?) {
         _downloading.value = model
-        _progress.value = 0f
-        runCatching {
-            val totalBytes = model.sizeMb * 1_000_000L
-            var doneBytes = 0L
-            for (file in model.files) {
-                val dest = File(dir(model), file)
-                if (dest.exists() && dest.length() > 1000) {
-                    doneBytes += dest.length(); continue
-                }
-                val part = File(dir(model), "$file.part")
-                val conn = URL(model.urlFor(file)).openConnection() as HttpURLConnection
-                conn.connectTimeout = 30_000
-                conn.readTimeout = 60_000
-                conn.instanceFollowRedirects = true
-                val code = conn.responseCode
-                require(code in 200..299) { "Download HTTP $code for $file" }
-                conn.inputStream.use { input ->
-                    part.outputStream().use { out ->
-                        val buf = ByteArray(256 * 1024)
-                        while (true) {
-                            val n = input.read(buf); if (n < 0) break
-                            out.write(buf, 0, n)
-                            doneBytes += n
-                            _progress.value =
-                                (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
-                        }
-                    }
-                }
-                check(part.length() > 1000) { "Downloaded $file is suspiciously small" }
-                if (dest.exists()) dest.delete()
-                check(part.renameTo(dest)) { "Could not finalize $file" }
-            }
-            check(isDownloaded(model)) { "Whisper ${model.label} incomplete after download" }
-            selected = model
-        }.also {
-            _progress.value = null
-            _downloading.value = null
-        }.onFailure {
-            if (it is kotlinx.coroutines.CancellationException) throw it
-        }
+        _progress.value = progress
     }
+
 }
 
 /** Records 16 kHz mono float PCM. Push-to-talk, capped at 60 s —

@@ -129,6 +129,16 @@ object NotificationStore {
     fun setEnabled(c: Context, v: Boolean) =
         prefs(c).edit().putBoolean("enabled", v).apply()
 
+    // Intent to enable, recorded before bouncing to Android settings.
+    // NOT the same as enabled: restricted-settings can block the grant,
+    // and the UI must never claim "on" for a permission Android refused.
+    fun pendingEnable(c: Context): Boolean = prefs(c).getBoolean("pending", false)
+    fun setPendingEnable(c: Context, v: Boolean) =
+        prefs(c).edit().putBoolean("pending", v).apply()
+
+    /** Truth, not optimism: on means Android actually granted access. */
+    fun effectivelyOn(c: Context): Boolean = enabledIn(c) && listenerGranted(c)
+
     fun add(c: Context, app: String, title: String, text: String) {
         if (!enabledIn(c)) return
         val arr = JSONArray(prefs(c).getString("list", "[]"))
@@ -142,7 +152,7 @@ object NotificationStore {
     }
 
     fun recent(c: Context, limit: Int = 30): String {
-        if (!enabledIn(c)) return "Notification summaries are off. The user can enable them in Settings."
+        if (!effectivelyOn(c)) return "Notification summaries are off (or Android access wasn't granted). The user can enable them in Settings."
         val arr = JSONArray(prefs(c).getString("list", "[]"))
         if (arr.length() == 0) return "No notifications captured yet."
         val fmt = SimpleDateFormat("MMM d h:mm a", Locale.US)

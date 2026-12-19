@@ -19,7 +19,12 @@ data class ToolCard(
     val output: String,
     val ok: Boolean,
     val blockedOffline: Boolean,
-    val chatId: String? = null
+    val chatId: String? = null,
+    // Chronology anchor: number of chat messages that existed when the
+    // tool ran. The card renders after that many messages, in the turn
+    // that produced it, instead of haunting the bottom forever.
+    val anchorIndex: Int = 0,
+    val seq: Long = 0L
 )
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
@@ -117,6 +122,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _toolCards = MutableStateFlow<List<ToolCard>>(emptyList())
     val toolCards: StateFlow<List<ToolCard>> = _toolCards.asStateFlow()
+    private var toolCardSeq = 0L
+
+    private fun addToolCard(card: ToolCard) {
+        val stamped = card.copy(seq = ++toolCardSeq)
+        // Cap per chat (and for the Tools screen bucket), so one busy
+        // chat can't evict another chat's cards from history.
+        val sameBucket = _toolCards.value.filter { it.chatId == stamped.chatId }
+        val others = _toolCards.value.filter { it.chatId != stamped.chatId }
+        _toolCards.value = (others + (sameBucket + stamped).takeLast(20))
+            .sortedBy { it.seq }
+    }
 
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
@@ -221,7 +237,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Permission dialog flow: explanation first, system prompt second,
      *  denial is a shrug, grant re-sends the original message. */
-    fun requestPermission(permission: String, resendText: String? = null) {
+    fun requestPermission(
+        permission: String, resendText: String? = null,
+        after: (() -> Unit)? = null
+    ) {
+        if (after != null) pendingPermissionAction = after
         val (title, why) = when (permission) {
             android.Manifest.permission.READ_CALENDAR ->
                 "Calendar access" to "Ember can read your upcoming events to answer schedule questions. Read-only, on-device, asked only now that you used it."
@@ -229,14 +249,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 "Contacts access" to "Ember can look up names, numbers, and emails you ask about. Read-only, on-device, asked only now that you used it."
             android.Manifest.permission.RECORD_AUDIO ->
                 "Microphone access" to "Voice input records only while you hold the mic button, and Whisper transcribes on-device. Asked only now that you tapped it."
+            android.Manifest.permission.POST_NOTIFICATIONS ->
+                "Download notifications" to "Downloads run in the background now, so they survive you leaving the app. Notifications show progress and a cancel button. Deny it and downloads still run, just quieter. Asked only now that you started one."
             else -> "Permission" to "Ember needs this for the feature you just used."
         }
         _permissionRequest.value = PermissionRequest(permission, title, why, resendText)
     }
 
+    // A download waiting on the notification-permission explanation.
+    // It runs either way; permission only decides visibility.
+    private var pendingDownload: (() -> Unit)? = null
+    // Action chained after a permission answer (e.g. onboarding voice:
+    // mic explanation first, Whisper download after, either way).
+    private var pendingPermissionAction: (() -> Unit)? = null
+
     fun permissionAnswered(granted: Boolean) {
         val req = _permissionRequest.value
         _permissionRequest.value = null
+        val pending = pendingDownload
+        pendingDownload = null
+        val chained = pendingPermissionAction
+        pendingPermissionAction = null
+        if (chained != null) {
+            if (!granted) _notice.value =
+                "No microphone access — voice stays off until you grant it. Download continues anyway."
+            chained()
+            return
+        }
+        if (pending != null) {
+            if (!granted) _notice.value =
+                "No notifications — download still runs in the background, just quieter."
+            pending()
+            return
+        }
         if (granted) {
             _notice.value = "Granted. Ember can use that now."
             req?.resendText?.let { send(it) }
@@ -245,7 +290,29 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun dismissPermissionRequest() { _permissionRequest.value = null }
+    fun dismissPermissionRequest() {
+        _permissionRequest.value = null
+        // Dismissing the explanation is not cancelling the download
+        // the user already asked for.
+        pendingPermissionAction?.also { pendingPermissionAction = null }?.invoke()
+        pendingDownload?.also { pendingDownload = null }?.invoke()
+    }
+
+    /** Lazy POST_NOTIFICATIONS: explain once, on first background
+     *  download, never at cold start. Denial is graceful. */
+    private fun withNotificationPermission(action: () -> Unit) {
+        val app = getApplication<Application>()
+        val granted = android.os.Build.VERSION.SDK_INT < 33 ||
+            DeviceTools.hasPermission(app, android.Manifest.permission.POST_NOTIFICATIONS)
+        val prefs = app.getSharedPreferences("downloads", android.content.Context.MODE_PRIVATE)
+        if (granted || prefs.getBoolean("notif_asked", false)) {
+            action()
+        } else {
+            prefs.edit().putBoolean("notif_asked", true).apply()
+            pendingDownload = action
+            requestPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     /** Stop button: cancel generation, keep partial text, mark it. */
     fun stopGeneration() {
@@ -294,13 +361,48 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _notice.value = "Offline — Whisper download is an online function and it's blocked."
             return
         }
-        viewModelScope.launch {
-            _notice.value = "Downloading Whisper ${model.label} (~${model.sizeMb} MB)…"
-            voiceStore.download(model).fold(
-                onSuccess = { _notice.value = "Whisper ${model.label} ready. Hold the mic and talk." },
-                onFailure = { _notice.value = "Whisper download failed: ${it.message}" }
+        if (DownloadCenter.isRunning("whisper-${model.id}")) return
+        withNotificationPermission {
+            val dir = voiceStore.dir(model)
+            val spec = DownloadSpec(
+                id = "whisper-${model.id}",
+                title = "Whisper ${model.label}",
+                kind = DownloadKind.WHISPER,
+                files = model.files.map { file ->
+                    DownloadFileSpec(
+                        url = model.urlFor(file),
+                        partPath = java.io.File(dir, "$file.part").absolutePath,
+                        destPath = java.io.File(dir, file).absolutePath
+                    )
+                },
+                progressTotal = model.sizeMb * 1_000_000L,
+                meta = model.id
             )
+            if (DownloadCenter.start(getApplication(), spec)) {
+                _notice.value = "Downloading Whisper ${model.label} in the background (~${model.sizeMb} MB). Leave the app; she'll keep going."
+            }
         }
+    }
+
+    /** Onboarding voice opt-in: select the model, ask for the mic
+     *  only now that the user enabled voice, then download in the
+     *  background. Skip in onboarding never reaches here, so no mic
+     *  prompt for people who didn't ask for voice. */
+    fun enableVoice(model: WhisperModel) {
+        voiceStore.selected = model
+        val startDownload = {
+            if (!voiceStore.isDownloaded(model)) downloadWhisper(model)
+            else _notice.value = "Voice ready: Whisper ${model.label}, on-device."
+        }
+        if (DeviceTools.hasPermission(getApplication(), android.Manifest.permission.RECORD_AUDIO)) {
+            startDownload()
+        } else {
+            requestPermission(android.Manifest.permission.RECORD_AUDIO, after = startDownload)
+        }
+    }
+
+    fun cancelDownload(id: String) {
+        DownloadCenter.cancel(getApplication(), id)
     }
 
     fun deleteWhisper(model: WhisperModel) {
@@ -340,9 +442,99 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (_current.value == null) _current.value = list.firstOrNull()
             modelStore.refreshStatus()
         }
+        observeDownloads()
         // Launch update check: online only, silent on failure. Offline
         // is a normal state here, not an error worth a dialog.
         checkForUpdates(manual = false)
+    }
+
+    private val handledDownloads = mutableSetOf<String>()
+
+    /** Mirror foreground-service download state into UI state and
+     *  turn terminal states into notices exactly once. The service
+     *  survives backgrounding; this observer is just the window. */
+    private fun observeDownloads() {
+        viewModelScope.launch {
+            DownloadCenter.states.collect { states ->
+                for (state in states.values) {
+                    if (state.status == DownloadStatus.RUNNING) {
+                        // A fresh run re-arms terminal handling.
+                        handledDownloads.removeAll { it.startsWith(state.id) }
+                    }
+                    when (state.kind) {
+                        DownloadKind.MODEL -> {
+                            _downloading.value = state.status == DownloadStatus.RUNNING
+                            modelStore.setDownloadProgress(
+                                if (state.status == DownloadStatus.RUNNING) state.progress else null)
+                            modelStore.refreshStatus()
+                        }
+                        DownloadKind.WHISPER -> {
+                            if (state.status == DownloadStatus.RUNNING) {
+                                voiceStore.setDownloadState(
+                                    WhisperModel.byId(state.meta), state.progress)
+                            } else {
+                                voiceStore.setDownloadState(null, null)
+                            }
+                        }
+                        DownloadKind.UPDATE -> {
+                            val ui = _update.value
+                            if (ui != null && ui.release.tag == state.meta) {
+                                _update.value = when (state.status) {
+                                    DownloadStatus.RUNNING -> ui.copy(
+                                        downloading = true, progress = state.progress)
+                                    DownloadStatus.DONE -> ui.copy(
+                                        downloading = false, progress = null,
+                                        downloaded = state.destPath?.let { java.io.File(it) },
+                                        error = null)
+                                    DownloadStatus.FAILED -> ui.copy(
+                                        downloading = false, progress = null,
+                                        error = state.message)
+                                    DownloadStatus.CANCELLED -> ui.copy(
+                                        downloading = false, progress = null,
+                                        error = "Download cancelled — partial kept, Install resumes.")
+                                }
+                            }
+                        }
+                    }
+                    if (state.status != DownloadStatus.RUNNING &&
+                        handledDownloads.add(state.id + state.status)) {
+                        when (state.kind) {
+                            DownloadKind.MODEL -> when (state.status) {
+                                DownloadStatus.DONE -> {
+                                    // File replaced under a possibly-loaded
+                                    // engine; unload the ghost. (N8)
+                                    engine.unload()
+                                    _notice.value = "Model downloaded. Say something."
+                                }
+                                DownloadStatus.FAILED ->
+                                    _notice.value = state.message
+                                DownloadStatus.CANCELLED ->
+                                    _notice.value = "Model download cancelled — partial kept, resume anytime."
+                                DownloadStatus.RUNNING -> Unit
+                            }
+                            DownloadKind.WHISPER -> when (state.status) {
+                                DownloadStatus.DONE ->
+                                    _notice.value = "Whisper ${state.title.removePrefix("Whisper ")} ready. Hold the mic and talk."
+                                DownloadStatus.FAILED ->
+                                    _notice.value = state.message
+                                DownloadStatus.CANCELLED ->
+                                    _notice.value = "Whisper download cancelled — partial kept."
+                                DownloadStatus.RUNNING -> Unit
+                            }
+                            DownloadKind.UPDATE -> {
+                                if (state.status == DownloadStatus.DONE &&
+                                    _update.value != null && state.destPath != null) {
+                                    // Dialog still open: user tapped Install
+                                    // and waited. Open the installer. If
+                                    // they left, the notification does it.
+                                    proceedInstall(java.io.File(state.destPath))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun checkForUpdates(manual: Boolean) {
@@ -392,39 +584,63 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (!BuildConfig.SELF_UPDATE) return
         val ui = _update.value ?: return
         if (ui.downloading) return
-        if (!connectivity.currentlyOnline() && ui.downloaded == null) {
+        val existing = ui.downloaded
+        if (existing != null) {
+            proceedInstall(existing)
+            return
+        }
+        if (!connectivity.currentlyOnline()) {
             _update.value = ui.copy(error = "Offline — download blocked until you're back online.")
             return
         }
-        viewModelScope.launch {
-            val file = ui.downloaded ?: run {
-                _update.value = ui.copy(downloading = true, progress = 0f, error = null)
-                updater.download(ui.release) { p ->
-                    _update.value = _update.value?.copy(progress = p)
-                }.fold(
-                    onSuccess = { it },
-                    onFailure = {
-                        if (it is CancellationException) throw it
-                        _update.value = _update.value?.copy(
-                            downloading = false, progress = null,
-                            error = "Download failed: ${it.message}")
-                        return@launch
-                    }
-                )
+        // Background download with resume + retries. The dialog
+        // mirrors service state; dismissing it with Later does not
+        // kill the download, and completion posts a notification
+        // whose tap opens the installer.
+        withNotificationPermission {
+            val dir = java.io.File(getApplication<Application>().cacheDir, "updates")
+                .apply { mkdirs() }
+            val dest = java.io.File(dir, "ember-${ui.release.tag}.apk")
+            val spec = DownloadSpec(
+                id = "update-${ui.release.tag}",
+                title = "Ember update",
+                kind = DownloadKind.UPDATE,
+                files = listOf(
+                    DownloadFileSpec(
+                        url = ui.release.apkUrl,
+                        partPath = java.io.File(dir, "ember-${ui.release.tag}.apk.part").absolutePath,
+                        destPath = dest.absolutePath,
+                        expectedSize = ui.release.apkSize,
+                        digest = ui.release.apkDigest
+                    )
+                ),
+                progressTotal = ui.release.apkSize,
+                meta = ui.release.tag
+            )
+            _update.value = _update.value?.copy(downloading = true, progress = 0f, error = null)
+            if (!DownloadCenter.start(getApplication(), spec)) {
+                _update.value = _update.value?.copy(downloading = false, progress = null,
+                    error = "Could not start background download.")
             }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        val ui = _update.value ?: return
+        DownloadCenter.cancel(getApplication(), "update-${ui.release.tag}")
+    }
+
+    private fun proceedInstall(file: java.io.File) {
+        if (updater.canInstall()) {
+            runCatching { updater.install(file) }.onFailure {
+                _update.value = _update.value?.copy(error = "Installer failed: ${it.message}")
+            }
+        } else {
+            // Downloaded and verified; now Android wants its toggle.
+            // Send the user there, keep the file, Install tap resumes.
             _update.value = _update.value?.copy(
-                downloading = false, progress = null, downloaded = file, error = null)
-            if (updater.canInstall()) {
-                runCatching { updater.install(file) }.onFailure {
-                    _update.value = _update.value?.copy(error = "Installer failed: ${it.message}")
-                }
-            } else {
-                // Downloaded and verified; now Android wants its toggle.
-                    // Send the user there, keep the file, Install tap resumes.
-                _update.value = _update.value?.copy(
-                    error = "Allow installs from Ember, then tap Install again.")
-                runCatching { updater.openInstallPermissionSettings() }
-            }
+                error = "Allow installs from Ember, then tap Install again.")
+            runCatching { updater.openInstallPermissionSettings() }
         }
     }
 
@@ -496,19 +712,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _notice.value = "Offline — model download is an online function and it's blocked until you're back online. Import a .litertlm from storage instead."
             return
         }
-        _downloading.value = true
-        viewModelScope.launch {
-            _notice.value = "Downloading Gemma 4 E2B (2.58 GB)…"
-            modelStore.downloadStock().fold(
-                onSuccess = {
-                    // File replaced under a possibly-loaded engine; unload
-                    // so next send loads the new file, not the ghost. (N8)
-                    engine.unload()
-                    _notice.value = "Model downloaded. Say something."
-                },
-                onFailure = { _notice.value = "Download failed: ${it.message}" }
+        withNotificationPermission {
+            val part = java.io.File(
+                getApplication<Application>().filesDir,
+                "${ModelStore.MODEL_FILE_NAME}.part"
             )
-            _downloading.value = false
+            val spec = DownloadSpec(
+                id = "model-stock",
+                title = "Gemma 4 E2B model",
+                kind = DownloadKind.MODEL,
+                files = listOf(
+                    DownloadFileSpec(
+                        url = ModelStore.MODEL_URL,
+                        partPath = part.absolutePath,
+                        destPath = modelStore.stockFile.absolutePath
+                    )
+                ),
+                progressTotal = (ModelStore.MODEL_SIZE_GB * 1e9).toLong()
+            )
+            if (DownloadCenter.start(getApplication(), spec)) {
+                _notice.value = "Downloading Gemma 4 E2B in the background (2.58 GB). Leave the app; she'll keep going and resume if the network hiccups."
+            }
         }
     }
 
@@ -584,9 +808,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = tools.execute(ToolCall(name, args))
             result.needsPermission?.let { requestPermission(it) }
-            _toolCards.value = (_toolCards.value +
-                ToolCard(result.name, result.output, result.ok, result.blockedOffline, _current.value?.id))
-                .takeLast(20)
+            // Manual Tools-screen runs belong to the Tools screen
+            // (chatId null), not whichever chat happens to be open.
+            addToolCard(ToolCard(result.name, result.output, result.ok, result.blockedOffline))
         }
     }
 
@@ -686,9 +910,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             "Grant it and I'll run it again; deny it and we move on."
                         break
                     }
-                    _toolCards.value = (_toolCards.value +
-                        ToolCard(result.name, result.output, result.ok, result.blockedOffline, chat.id))
-                        .takeLast(20)
+                    // Anchor after the user's message (already appended),
+                    // before the assistant's final answer lands.
+                    addToolCard(ToolCard(
+                        result.name, result.output, result.ok, result.blockedOffline,
+                        chatId = chat.id, anchorIndex = chat.messages.size
+                    ))
                     // Cap injection at 1,500 chars; full text stays on the
                     // card. One web_fetch shouldn't evict the whole brain. (P3)
                     toolResults.append("${result.name}: ${result.output.take(400)}\n")

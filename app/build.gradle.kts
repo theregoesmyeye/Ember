@@ -18,8 +18,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 13
-        versionName = "2.0"
+        versionCode = 14
+        versionName = "2.1"
         // CI embeds its run number so the updater can tell which
         // release this build IS. Tags are v<run number>, versionCode
         // is a different counter, and comparing them directly would
@@ -65,6 +65,22 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    packaging {
+        jniLibs {
+            // sherpa-onnx ships c-api/cxx-api libs the Kotlin API never
+            // loads (OfflineRecognizer loads sherpa-onnx-jni, which
+            // links onnxruntime only — verified DT_NEEDED). ~4.9 MB
+            // of arm64 furniture nobody sits on. The remaining bulk
+            // is libonnxruntime itself; that one earns its rent.
+            excludes += listOf(
+                "**/libsherpa-onnx-c-api.so",
+                "**/libsherpa-onnx-cxx-api.so"
+            )
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
     compileOptions {

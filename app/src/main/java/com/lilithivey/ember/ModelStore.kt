@@ -8,8 +8,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Model files: downloaded stock E2B in one slot, imported anything in
@@ -107,74 +105,19 @@ class ModelStore(private val context: Context) {
         refreshStatus()
     }
 
-    suspend fun downloadStock(): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val part = File(context.filesDir, "$MODEL_FILE_NAME.part")
-            var existing = if (part.exists()) part.length() else 0L
-            // A partial bigger than the model is not a partial, it's soup.
-            if (existing > 3_200_000_000L) { part.delete(); existing = 0 }
-            val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
-            conn.connectTimeout = 30_000
-            conn.readTimeout = 60_000
-            conn.instanceFollowRedirects = true
-            if (existing > 0) conn.setRequestProperty("Range", "bytes=$existing-")
-            conn.connect()
-            val code = conn.responseCode
-            // Resume only on 206. A 200 means the server ignored Range and
-            // is sending the whole file; appending it to the partial made
-            // a corrupt 5 GB "model" in v1.6. Restart instead.
-            // 416 = partial already complete (killed before rename).
-            // Verify and promote it instead of bricking forever. (N3)
-            if (code == 416 && existing in 2_300_000_000L..2_900_000_000L) {
-                finalizeStock(part); return@runCatching stockFile
-            }
-            if (code == 416) { part.delete(); error("Stale partial discarded — tap download again.") }
-            val resuming = existing > 0 && code == 206
-            require(code == 200 || code == 206) { "Download HTTP $code" }
-            if (resuming) {
-                // 206 must actually start where we asked, or it's a splice.
-                val range = conn.getHeaderField("Content-Range") ?: ""
-                val start = Regex("bytes (\\d+)-").find(range)?.groupValues?.get(1)?.toLongOrNull()
-                require(start == existing) { "Server resumed at $start, expected $existing. Partial kept; retry." }
-            }
-            if (existing > 0 && !resuming) existing = 0
-            val lengthKnown = conn.contentLengthLong > 0
-            val total = (conn.contentLengthLong.takeIf { it > 0 } ?: 0L) + existing
-            var lastPct = -1
-            conn.inputStream.use { input ->
-                java.io.FileOutputStream(part, resuming).use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    var done = existing
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (total > 0) {
-                            val pct = (done * 100 / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) { // P7: 1% steps, not 10k updates
-                                lastPct = pct
-                                _downloadProgress.value = pct / 100f
-                            }
-                        }
-                    }
-                }
-            }
-            // Verify size: against Content-Length when known, else against
-            // the known ~2.58 GB with tolerance. ">50 MB" accepted truncated
-            // downloads and error pages alike. Generous, not correct.
-            // Exact check only when length was actually known; chunked
-            // resume made total==existing and bricked the partial. (N3)
-            if (lengthKnown) check(part.length() == total) {
-                "Download truncated: ${part.length()} of $total bytes. Resume will retry."
-            } else check(part.length() in 2_300_000_000L..2_900_000_000L) {
-                "Download size ${part.length()} is not the E2B model."
-            }
-            finalizeStock(part)
-            stockFile
-        }.also { _downloadProgress.value = null }
-            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    /** Service finished downloading the .part; verify size sanity
+     *  and swap into place. Background service owns the fetching now
+     *  (Downloads.kt); this owns the label-checking. */
+    fun finalizeDownloadedStock(part: File) {
+        if (part.length() !in 2_300_000_000L..2_900_000_000L) {
+            val size = part.length()
+            part.delete()
+            error("Download size $size is not the E2B model. Partial discarded.")
+        }
+        finalizeStock(part)
     }
+
+    internal fun setDownloadProgress(v: Float?) { _downloadProgress.value = v }
 
     suspend fun importModel(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
         runCatching {

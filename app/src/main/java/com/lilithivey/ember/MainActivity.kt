@@ -1,8 +1,9 @@
 package com.lilithivey.ember
 
-import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -105,10 +106,29 @@ fun AppRoot(
     val scope = rememberCoroutineScope()
     var pendingDelete by remember { mutableStateOf<Chat?>(null) }
 
-    val notifLauncher = rememberLauncherForActivityResult(
+    // Lazy permission dialog renders above onboarding too: setup can
+    // start background downloads and enable voice, and an explanation
+    // dialog nobody can see explains nothing.
+    val permissionRequest by vm.permissionRequest.collectAsStateWithLifecycle()
+    val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
-    val ctx = androidx.compose.ui.platform.LocalContext.current
+    ) { granted -> vm.permissionAnswered(granted) }
+    permissionRequest?.let { req ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissPermissionRequest() },
+            title = { Text(req.title) },
+            text = { Text(req.explanation, color = Bone, fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = { permissionLauncher.launch(req.permission) }) {
+                    Text("Continue")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.permissionAnswered(false) }) { Text("Not now") }
+            }
+        )
+    }
+
     val showOnboarding by vm.showOnboarding.collectAsStateWithLifecycle()
     if (showOnboarding) {
         // First run (or re-run from Settings). Setup owns the screen;
@@ -116,14 +136,9 @@ fun AppRoot(
         OnboardingScreen(vm, online)
         return
     }
-    LaunchedEffect(Unit) {
-        // Ask once per cold start only if not already granted. Nagging
-        // with a permission dialog is still nagging.
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
+    // No cold-start permission asks. POST_NOTIFICATIONS is requested
+    // lazily, with an explanation, when the first background download
+    // starts (ChatViewModel.withNotificationPermission).
 
     // Shared text lands here; user chooses summarize/save/ask.
     LaunchedEffect(sharedIncoming) {
@@ -158,33 +173,13 @@ fun AppRoot(
             }
         )
     }
-    // Lazy permission: explanation dialog first, system prompt only
-    // after the user taps Continue. Denial is graceful.
-    val permissionRequest by vm.permissionRequest.collectAsStateWithLifecycle()
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> vm.permissionAnswered(granted) }
-    permissionRequest?.let { req ->
-        AlertDialog(
-            onDismissRequest = { vm.dismissPermissionRequest() },
-            title = { Text(req.title) },
-            text = { Text(req.explanation, color = Bone, fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = { permissionLauncher.launch(req.permission) }) {
-                    Text("Continue")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { vm.permissionAnswered(false) }) { Text("Not now") }
-            }
-        )
-    }
-
     val update by vm.update.collectAsStateWithLifecycle()
     update?.let { ui ->
         // Update prompt. Install is a tap, never a surprise.
         AlertDialog(
-            onDismissRequest = { if (!ui.downloading) vm.dismissUpdate() },
+            // Later dismisses the dialog, not the download. She
+            // keeps fetching in the background either way.
+            onDismissRequest = { vm.dismissUpdate() },
             title = { Text("Update available") },
             text = {
                 Column {
@@ -204,8 +199,11 @@ fun AppRoot(
                             progress = { ui.progress ?: 0f }, color = Amber,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Text("Downloading… ${((ui.progress ?: 0f) * 100).toInt()}%",
+                        Text("Downloading in the background… ${((ui.progress ?: 0f) * 100).toInt()}%. Leave the app; a notification will say when it's ready.",
                             color = Muted, fontSize = 13.sp)
+                        TextButton(onClick = { vm.cancelUpdateDownload() }) {
+                            Text("Cancel download")
+                        }
                     }
                     ui.error?.let {
                         Spacer(Modifier.height(8.dp))
@@ -219,7 +217,7 @@ fun AppRoot(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { vm.dismissUpdate() }, enabled = !ui.downloading) {
+                TextButton(onClick = { vm.dismissUpdate() }) {
                     Text("Later")
                 }
             }
@@ -381,12 +379,19 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
     }
     val listState = rememberLazyListState()
     val messages = current?.messages ?: emptyList()
-    // Cards/streaming belong to their chat, not whichever is open. (B8/B19)
-    val toolCards = allToolCards.filter { it.chatId == null || it.chatId == current?.id }
+    // Cards belong to their chat and their turn. Null-chat cards are
+    // manual Tools-screen runs; they stay on that screen. (B8/B19)
+    val toolCards = allToolCards.filter { it.chatId != null && it.chatId == current?.id }
+        .sortedBy { it.seq }
+    val preCards = toolCards.filter { it.anchorIndex <= 0 }
+    val endCards = toolCards.filter { it.anchorIndex > messages.size }
     val showStreaming = streaming.isNotEmpty() && streamingChatId == current?.id
 
     LaunchedEffect(messages.size, toolCards.size, showStreaming) {
-        val count = messages.size + toolCards.size + if (showStreaming) 1 else 0
+        // Inline cards ride inside their message's item; only pre/end
+        // cards are items of their own. Counting ghosts scrolls nowhere.
+        val count = messages.size + preCards.size + endCards.size +
+            if (showStreaming) 1 else 0
         if (count > 0) listState.animateScrollToItem(count - 1)
     }
     // Follow streaming only if already near the bottom; don't wrestle
@@ -417,8 +422,18 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             }
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            itemsIndexed(messages, key = { i, m -> "m$i-${m.ts}" }) { _, msg -> MessageBubble(msg, vm, userName) }
-            itemsIndexed(toolCards, key = { i, c -> "t$i-${c.name}" }) { _, card -> ToolCardView(card) }
+            itemsIndexed(preCards, key = { _, c -> "t${c.seq}" }) { _, card -> ToolCardView(card) }
+            itemsIndexed(messages, key = { i, m -> "m$i-${m.ts}" }) { i, msg ->
+                Column {
+                    MessageBubble(msg, vm, userName)
+                    // Cards anchored after this message: the turn that
+                    // ran the tool, in chronological order. No more
+                    // weather card getting bumped to the bottom.
+                    toolCards.filter { it.anchorIndex == i + 1 }
+                        .forEach { card -> key(card.seq) { ToolCardView(card) } }
+                }
+            }
+            itemsIndexed(endCards, key = { _, c -> "t${c.seq}" }) { _, card -> ToolCardView(card) }
             if (showStreaming) {
                 item { MessageBubble(Message("assistant", streaming), vm, userName, isStreaming = true) }
             }
@@ -643,7 +658,9 @@ fun ToolsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier) {
         ) { Text(if (online) "Weather" else "Weather (offline — blocked)") }
 
         Spacer(Modifier.height(20.dp))
-        toolCards.forEach { ToolCardView(it) }
+        // Only manual runs live here; chat tool cards stay in their chat.
+        toolCards.filter { it.chatId == null }.sortedBy { it.seq }
+            .forEach { ToolCardView(it) }
     }
 }
 
@@ -743,7 +760,10 @@ fun SettingsScreen(vm: ChatViewModel, online: Boolean, modifier: Modifier, onRun
         progress?.let {
             LinearProgressIndicator(progress = { it }, color = Amber,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-            Text("Downloading… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
+            Text("Downloading in the background… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
+            TextButton(onClick = { vm.cancelDownload("model-stock") }) {
+                Text("Cancel download")
+            }
         }
         importProgress?.let {
             LinearProgressIndicator(progress = { it }, color = Amber,
@@ -1020,7 +1040,12 @@ fun VoiceSettings(vm: ChatViewModel, online: Boolean) {
     progress?.let {
         LinearProgressIndicator(progress = { it }, color = Amber,
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-        Text("Downloading Whisper… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
+        Text("Downloading Whisper in the background… ${(it * 100).toInt()}%", color = Muted, fontSize = 13.sp)
+        downloading?.let { model ->
+            TextButton(onClick = { vm.cancelDownload("whisper-${model.id}") }) {
+                Text("Cancel download")
+            }
+        }
     }
 }
 
@@ -1029,8 +1054,30 @@ fun NotificationSettings(vm: ChatViewModel) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
     @Suppress("UNUSED_EXPRESSION") refresh
-    val enabled = NotificationStore.enabledIn(ctx)
+    // Returning from Android settings is where the truth changes.
+    // Recheck the actual grant on every resume; never trust a local
+    // toggle that was flipped before Android said yes. It said no
+    // once (restricted settings) and the UI lied about it.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                if (NotificationStore.listenerGranted(ctx) &&
+                    NotificationStore.pendingEnable(ctx)
+                ) {
+                    NotificationStore.setEnabled(ctx, true)
+                    NotificationStore.setPendingEnable(ctx, false)
+                }
+                refresh++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val granted = NotificationStore.listenerGranted(ctx)
+    // On means granted. A pending/blocked attempt reads as off.
+    val enabled = NotificationStore.effectivelyOn(ctx)
+    val pending = NotificationStore.pendingEnable(ctx)
     var showExplain by remember { mutableStateOf(false) }
     Text("Notification summaries", color = Amber, fontWeight = FontWeight.Bold)
     Text(
@@ -1049,11 +1096,7 @@ fun NotificationSettings(vm: ChatViewModel) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!enabled) {
             Button(onClick = { showExplain = true }) { Text("Enable…") }
-        } else {
-            Button(onClick = {
-                NotificationStore.setEnabled(ctx, false); refresh++
-            }) { Text("Turn off") }
-            if (!granted) Button(onClick = {
+            if (pending && !granted) Button(onClick = {
                 runCatching {
                     ctx.startActivity(
                         Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
@@ -1061,10 +1104,39 @@ fun NotificationSettings(vm: ChatViewModel) {
                     )
                 }
             }) { Text("Grant Android access") }
+        } else {
+            Button(onClick = {
+                NotificationStore.setEnabled(ctx, false)
+                NotificationStore.setPendingEnable(ctx, false)
+                refresh++
+            }) { Text("Turn off") }
         }
         Button(onClick = { NotificationStore.clear(ctx); refresh++ }) {
             Text("Clear stored")
         }
+    }
+    if (!granted && (pending || NotificationStore.enabledIn(ctx))) {
+        // Android 13+ restricts sensitive permissions for sideloaded apps
+        // until the user un-restricts them in App info. The toggle just
+        // refuses; without these steps it looks like Ember is broken.
+        // She isn't. Android is being a bouncer.
+        Text(
+            "Android blocking it as a \"restricted setting\"? Sideloaded " +
+                "apps get that. Fix: Settings → Apps → Ember → ⋮ menu → " +
+                "Allow restricted settings → authenticate, then come back " +
+                "and grant access. One-time ritual.",
+            color = Muted, fontSize = 13.sp
+        )
+        Button(onClick = {
+            runCatching {
+                ctx.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + ctx.packageName)
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }) { Text("Open Ember app info") }
     }
     if (showExplain) {
         AlertDialog(
@@ -1074,15 +1146,21 @@ fun NotificationSettings(vm: ChatViewModel) {
                 Text(
                     "Ember will store recent notifications locally (last 100) " +
                         "so the model can summarize what you missed. Android " +
-                        "will ask you to grant listener access next. You can " +
-                        "turn this off and clear the stored list any time.",
+                        "will ask you to grant listener access next. If " +
+                        "Android calls it a restricted setting (sideloaded " +
+                        "apps get that), Ember's Settings will walk you " +
+                        "through un-restricting it. You can turn this off " +
+                        "and clear the stored list any time.",
                     color = Bone, fontSize = 14.sp
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     showExplain = false
-                    NotificationStore.setEnabled(ctx, true)
+                    // Intent only. Enabled flips on resume IF Android
+                    // actually granted it; restricted-settings blocks
+                    // must read as off, not as a successful enable.
+                    NotificationStore.setPendingEnable(ctx, true)
                     refresh++
                     runCatching {
                         ctx.startActivity(

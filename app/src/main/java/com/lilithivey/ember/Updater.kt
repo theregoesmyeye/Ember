@@ -37,7 +37,8 @@ class Updater(private val context: Context) {
         val notes: String,
         val apkUrl: String,
         val apkSize: Long,
-        val publishedAtMs: Long
+        val publishedAtMs: Long,
+        val apkDigest: String? = null
     )
 
     private val prefs = context.getSharedPreferences("update_prefs", Context.MODE_PRIVATE)
@@ -70,17 +71,22 @@ class Updater(private val context: Context) {
         val assets = json.optJSONArray("assets")
         var apkUrl = ""
         var apkSize = 0L
+        var apkDigest: String? = null
         if (assets != null) for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             if (a.optString("name") == APK_ASSET) {
                 apkUrl = a.optString("browser_download_url")
                 apkSize = a.optLong("size")
+                // GitHub advertises a sha256 digest per asset now.
+                // When present, the downloader verifies it; when
+                // absent, size + package checks still apply.
+                apkDigest = a.optString("digest").ifBlank { null }
             }
         }
         // No APK asset, no update. A release without the app in it is
         // just a press release.
         if (apkUrl.isBlank() || apkSize !in 1_000_000L..300_000_000L) return@withContext null
-        val release = Release(tag, run, json.optString("body"), apkUrl, apkSize, published)
+        val release = Release(tag, run, json.optString("body"), apkUrl, apkSize, published, apkDigest)
         if (isNewer(release)) release else null
     }
 
@@ -96,51 +102,7 @@ class Updater(private val context: Context) {
         return release.publishedAtMs > installedAt && installedAt > 0
     }
 
-    /** Download the APK to cache, verify byte count against the asset
-     *  size GitHub advertised, then verify it's actually a newer Ember
-     *  before anyone installs anything. Trust, then check the label. */
-    suspend fun download(release: Release, onProgress: (Float) -> Unit): Result<File> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-                val dest = File(dir, "ember-${release.tag}.apk")
-                if (dest.exists() && dest.length() == release.apkSize) {
-                    verifyApk(dest); return@runCatching dest
-                }
-                val part = File(dir, "ember-${release.tag}.apk.part")
-                if (part.exists()) part.delete()
-                val conn = URL(release.apkUrl).openConnection() as HttpURLConnection
-                conn.connectTimeout = 30_000
-                conn.readTimeout = 60_000
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "Ember/${BuildConfig.VERSION_NAME}")
-                require(conn.responseCode == 200) { "Download HTTP ${conn.responseCode}" }
-                var lastPct = -1
-                conn.inputStream.use { input ->
-                    part.outputStream().use { out ->
-                        val buf = ByteArray(256 * 1024)
-                        var done = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            done += n
-                            val pct = (done * 100 / release.apkSize).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) { lastPct = pct; onProgress(pct / 100f) }
-                        }
-                    }
-                }
-                check(part.length() == release.apkSize) {
-                    "Download truncated: ${part.length()} of ${release.apkSize} bytes"
-                }
-                if (dest.exists()) dest.delete()
-                check(part.renameTo(dest)) { "Could not finalize update file" }
-                verifyApk(dest)
-                dest
-            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
-        }
-
-    private fun verifyApk(file: File) {
+    fun verifyApk(file: File) {
         val pm = context.packageManager
         val info = if (Build.VERSION.SDK_INT >= 33) {
             pm.getPackageArchiveInfo(file.absolutePath,

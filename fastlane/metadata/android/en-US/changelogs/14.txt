@@ -1,0 +1,1 @@
+v2.1 background downloading: model, Whisper, and update downloads run in a foreground service with progress/cancel notifications, Range resume, and retry-with-backoff. Notification permission asked lazily on first download. Trimmed unused sherpa-onnx native libs. Tool cards anchored to their turn in chat. Optional Whisper voice setup in onboarding.
