@@ -24,7 +24,7 @@ object ContextAssembler {
             $memory
 
             Current time: $now.
-            You run on-device (Gemma 4 E2B). You are Ember, on-device only; don't claim capabilities you don't have here.
+            You run on-device (Gemma 4 E2B). You are Ember, on-device only; don't claim capabilities you don't have here. Never output bracketed interface or tool placeholders; history notes in parentheses are narration, not words to repeat. Speak naturally.
 
             ${ToolProtocol.instructions(online)}
 
@@ -40,18 +40,25 @@ object ContextAssembler {
     private fun stripBlocks(text: String): String {
         val cut = listOf("```ui", "```tool").map { text.indexOf(it) }.filter { it >= 0 }.minOrNull()
         val src = if (cut != null && !blockRegex.containsMatchIn(text))
-            text.substring(0, cut) + "[interface]" else text
+            text.substring(0, cut) + "(Ember started building an interface.)" else text
         return blockRegex.replace(src) { m ->
-        if (m.groupValues[1] == "tool") return@replace "[tool call]"
+        if (m.groupValues[1] == "tool") return@replace "(Ember used a tool.)"
         val body = m.groupValues[2]
         val title = Regex("\"title\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)
         val labels = Regex("\"label\"\\s*:\\s*\"([^\"]+)\"").findAll(body)
             .map { it.groupValues[1] }.take(6).toList()
+        // Natural prose, not a bracket template. v1.7's bracketed form
+        // got parroted back verbatim as a reply. E2B copies formats;
+        // give it nothing worth copying.
         buildString {
-            append("[interface")
-            if (title != null) append(": $title")
-            if (labels.isNotEmpty()) append(" — options: ${labels.joinToString(", ")}")
-            append("]")
+            append("(Ember showed ")
+            if (title != null) append("a $title card")
+            if (labels.isNotEmpty()) {
+                if (title != null) append(" with ")
+                append("buttons: ${labels.joinToString(", ")}")
+            }
+            if (title == null && labels.isEmpty()) append("an interface")
+            append(".)")
         }
         }
     }

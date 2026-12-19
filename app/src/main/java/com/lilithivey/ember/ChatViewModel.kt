@@ -76,6 +76,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissNotice() { _notice.value = null }
 
+    // Defense in depth: E2B parrots history notation. Any bracketed
+    // interface/tool placeholder line in a reply dies here, before
+    // display or save, no matter what the prompt said.
+    private val placeholderLine = Regex(
+        "(?im)^[ \t]*\\[(?:interface|tool call)[^\\]]*\\][ \t]*$"
+    )
+    private fun sanitizeReply(text: String): String =
+        placeholderLine.replace(text, "").replace(Regex("\n{3,}"), "\n\n").trim()
+
+
     private fun refreshChats() {
         viewModelScope.launch(Dispatchers.IO) { _chats.value = chatStore.list() }
     }
@@ -264,11 +274,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         val now = System.currentTimeMillis()
                         if (now - lastFlush >= 50) {
                             lastFlush = now
-                            _streaming.value = sb.toString()
+                            _streaming.value = sanitizeReply(sb.toString())
                         }
                     }
-                    _streaming.value = sb.toString()
-                    val reply = sb.toString().trim()
+                    _streaming.value = sanitizeReply(sb.toString())
+                    val reply = sanitizeReply(sb.toString())
                     val call = ToolProtocol.parse(reply)
                     if (call == null) { finalText = reply; break }
                     if (round == 3) {

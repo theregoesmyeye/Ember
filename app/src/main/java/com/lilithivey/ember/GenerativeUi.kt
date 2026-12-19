@@ -15,7 +15,7 @@ object UiProtocol {
         ```ui
         {"components":[{"type":"card","title":"T","body":"text"},{"type":"button","label":"Do it","send":"sent as Amy when tapped"},{"type":"button","label":"Search","tool":"web_search","args":{"query":"x"}},{"type":"slider","label":"Heat","min":0,"max":100,"value":50,"send":"Heat is {value}"},{"type":"toggle","label":"On","value":true,"send":"On: {value}"},{"type":"input","label":"Name","send":"Name: {value}"},{"type":"list","items":["one","two"]},{"type":"chips","items":["yes","no"],"send":"{value}"},{"type":"progress","label":"Done","value":0.7},{"type":"divider"},{"type":"text","body":"plain"}]}
         ```
-        Use for options/confirmations/settings/results. Few components. {value} = slider/toggle/input/chip value. NEVER re-emit an interface Amy already answered; acknowledge her choice in text instead.
+        Use for options/confirmations/settings/results. Few components. {value} = slider/toggle/input/chip value. NEVER re-emit an interface Amy already answered; acknowledge her choice in text instead. Every button's send must carry a meaningful choice (e.g. send:"Dinner: Pizza"); never a lone Next/Continue/OK button with no actual option. If you need a follow-up, ask in plain text or offer real choices as buttons.
     """.trimIndent()
 
     /** Split a message into plain-text and ui-block segments, in order. */
@@ -35,13 +35,13 @@ object UiProtocol {
             // Malformed ui JSON renders as a placeholder, not raw JSON
             // dumped on Amy like a debug log with ambitions.
             if (comps.isNotEmpty()) out.add(Segment.Ui(comps.take(12)))
-            else out.add(Segment.Text("[interface failed to render]"))
+            else out.add(Segment.Text("(that interface didn't render)"))
             last = m.range.last + 1
         }
         if (last < text.length) {
             var t = text.substring(last).trim()
             val cut = t.indexOf("```ui")
-            if (cut >= 0) t = (t.substring(0, cut).trim() + "\n[interface failed to render]").trim()
+            if (cut >= 0) t = (t.substring(0, cut).trim() + "\n(that interface didn't render)").trim()
             if (t.isNotEmpty()) out.add(Segment.Text(t))
         }
         if (out.isEmpty()) out.add(Segment.Text(text))

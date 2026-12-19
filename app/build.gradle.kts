@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Version rule, same as TheRealEve: +1 code, +0.1 name, every release.
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.7.1"
         // Phone-only app. x86_64 emulator libs were half the APK wearing a trench coat.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
