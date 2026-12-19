@@ -64,7 +64,12 @@ class ModelStore(private val context: Context) {
         else -> null
     }
 
-    val pendingImportFile: File get() = File(context.filesDir, "$IMPORTED_FILE_NAME.pending")
+    // MUST end in .litertlm: LiteRT-LM decides the format from the
+    // path extension, not the contents. The old ".pending" suffix
+    // made every import since v1.7 fail validation with
+    // INVALID_ARGUMENT "unsupported or unknown file format" on a
+    // perfectly good file. The file was fine. The name was a lie.
+    val pendingImportFile: File get() = File(context.filesDir, "pending-import.litertlm")
 
     /** Promote a validated pending import into the import slot. */
     fun promotePendingImport(): File {
@@ -81,7 +86,12 @@ class ModelStore(private val context: Context) {
         return importedFile
     }
 
-    fun discardPendingImport() { runCatching { pendingImportFile.delete() } }
+    fun discardPendingImport() {
+        runCatching { pendingImportFile.delete() }
+        // Legacy v1.7-v2.1.1 pending name; sweep it so a stale
+        // multi-GB corpse does not squat in filesDir forever.
+        runCatching { File(context.filesDir, "$IMPORTED_FILE_NAME.pending").delete() }
+    }
 
     fun statusLine(): String {
         val stock = if (stockFile.exists()) "E2B downloaded (${gb(stockFile)})" else "E2B not downloaded"
@@ -150,6 +160,15 @@ class ModelStore(private val context: Context) {
             // Under 50 MB is not a language model, it's a screensaver.
             check(tmp.length() > 50_000_000) { "File too small to be a model (${tmp.length()} bytes)" }
             if (total > 0) check(tmp.length() == total) { "Import truncated: ${tmp.length()} of $total bytes" }
+            // Magic check before engine validation, so a wrong file
+            // gets a human error instead of native INVALID_ARGUMENT.
+            // .litertlm bundles start with the LITERTLM header.
+            val header = ByteArray(8)
+            val read = tmp.inputStream().use { it.read(header) }
+            check(read == 8 && String(header, Charsets.US_ASCII) == "LITERTLM") {
+                "That file is not a .litertlm model (bad header). " +
+                    "Pick the plain .litertlm file, not a .task, .gguf, or -gpu/-web variant."
+            }
             tmp // pending; VM validates load, then promotes or discards
         }.also { _importProgress.value = null }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
