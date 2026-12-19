@@ -220,7 +220,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             items(messages) { msg -> MessageBubble(msg, vm) }
             items(toolCards) { card -> ToolCardView(card) }
             if (streaming.isNotEmpty()) {
-                item { MessageBubble(Message("assistant", streaming), vm) }
+                item { MessageBubble(Message("assistant", streaming), vm, isStreaming = true) }
             }
             if (busy && streaming.isEmpty()) {
                 item {
@@ -255,7 +255,7 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
 }
 
 @Composable
-fun MessageBubble(msg: Message, vm: ChatViewModel) {
+fun MessageBubble(msg: Message, vm: ChatViewModel, isStreaming: Boolean = false) {
     val isUser = msg.role == "user"
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -277,7 +277,7 @@ fun MessageBubble(msg: Message, vm: ChatViewModel) {
                 } else {
                     // Generative UI: text segments render as text, ui
                     // blocks render as actual components. Buttons talk back.
-                    UiProtocol.segments(msg.text).forEach { seg ->
+                    UiProtocol.segments(if (isStreaming) hidePartialBlocks(msg.text) else msg.text).forEach { seg ->
                         when (seg) {
                             is UiProtocol.Segment.Text ->
                                 Text(seg.text, color = Bone, fontSize = 15.sp)
@@ -579,4 +579,23 @@ fun GeneratedComponent(c: JSONObject, vm: ChatViewModel) {
                 color = Amber, modifier = Modifier.fillMaxWidth())
         }
     }
+}
+
+/** While streaming, never show raw ui/tool JSON being born. Cut the text
+ *  at the first fenced block start and show a placeholder instead; the
+ *  finished message renders the real components. */
+fun hidePartialBlocks(text: String): String {
+    val markers = listOf("```ui", "```tool", "``ui", "`ui", "```")
+    var cut = -1
+    var label = "Building interface…"
+    for (m in markers) {
+        val i = text.indexOf(m)
+        if (i >= 0 && (cut < 0 || i < cut)) {
+            cut = i
+            label = if (m.contains("tool")) "Working…" else "Building interface…"
+        }
+    }
+    if (cut < 0) return text
+    val before = text.substring(0, cut).trim()
+    return if (before.isEmpty()) label else "$before\n\n$label"
 }
