@@ -37,7 +37,11 @@ object ContextAssembler {
     /** Raw ui/tool JSON in history teaches E2B to re-emit the whole
      *  interface after Amy already answered it (Dec 19 chicken incident).
      *  Replace with a short placeholder carrying title/labels only. */
-    private fun stripBlocks(text: String): String = blockRegex.replace(text) { m ->
+    private fun stripBlocks(text: String): String {
+        val cut = listOf("```ui", "```tool").map { text.indexOf(it) }.filter { it >= 0 }.minOrNull()
+        val src = if (cut != null && !blockRegex.containsMatchIn(text))
+            text.substring(0, cut) + "[interface]" else text
+        return blockRegex.replace(src) { m ->
         if (m.groupValues[1] == "tool") return@replace "[tool call]"
         val body = m.groupValues[2]
         val title = Regex("\"title\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1)
@@ -48,6 +52,7 @@ object ContextAssembler {
             if (title != null) append(": $title")
             if (labels.isNotEmpty()) append(" — options: ${labels.joinToString(", ")}")
             append("]")
+        }
         }
     }
 
@@ -62,7 +67,7 @@ object ContextAssembler {
             val clean = stripBlocks(it.text).trim().take(400)
             sb.append("${if (it.role == "user") "Amy" else "Ember"}: $clean\n")
         }
-        sb.append("\nAmy: $newMessage\nEmber:")
-        return sb.toString().takeLast(4000)
+        // Cap history, never Amy's actual words. (N7)
+        return sb.toString().takeLast(2500) + "\nAmy: $newMessage\nEmber:"
     }
 }

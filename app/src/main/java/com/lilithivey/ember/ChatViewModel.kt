@@ -91,9 +91,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun openChat(chat: Chat) { _current.value = chat }
 
     fun deleteChat(chat: Chat) {
-        deletedIds.add(chat.id)
         viewModelScope.launch(Dispatchers.IO) {
-            chatStore.delete(chat.id)
+            synchronized(deletedIds) {
+                deletedIds.add(chat.id)
+                chatStore.delete(chat.id)
+            }
             _chats.value = chatStore.list()
             if (_current.value?.id == chat.id) _current.value = _chats.value.firstOrNull()
         }
@@ -120,7 +122,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _notice.value = "Downloading Gemma 4 E2B (2.58 GB)…"
             modelStore.downloadStock().fold(
-                onSuccess = { _notice.value = "Model downloaded. Say something." },
+                onSuccess = {
+                    // File replaced under a possibly-loaded engine; unload
+                    // so next send loads the new file, not the ghost. (N8)
+                    engine.unload()
+                    _notice.value = "Model downloaded. Say something."
+                },
                 onFailure = { _notice.value = "Download failed: ${it.message}" }
             )
             _downloading.value = false
@@ -174,9 +181,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // stock while the import is still the loaded brain. (B19)
         viewModelScope.launch {
             val stock = modelStore.stockFile
-            if (stock.exists()) runCatching { engine.ensureLoaded(stock) }
-            else engine.unload()
-            _notice.value = "Stock E2B active."
+            _notice.value = when {
+                !stock.exists() -> { engine.unload(); "No stock model downloaded — import or download one." }
+                runCatching { engine.ensureLoaded(stock) }.isSuccess -> "Stock E2B active."
+                else -> "Stock model failed to load."
+            }
         }
     }
 
@@ -187,6 +196,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Direct tool run from the Tools screen (buttons, not model). */
     fun runTool(name: String, args: org.json.JSONObject) {
+        if (name !in ToolProtocol.ONLINE_TOOLS && name !in ToolProtocol.OFFLINE_TOOLS) {
+            _notice.value = "Unknown tool: $name"; return
+        }
+        if (_busy.value || _downloading.value || _importing.value) {
+            _notice.value = "Busy — tool waits its turn."; return
+        }
         viewModelScope.launch {
             val result = tools.execute(ToolCall(name, args))
             _toolCards.value = (_toolCards.value +
@@ -236,6 +251,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 var prompt = ContextAssembler.userPrompt(history, text)
                 var finalText = ""
+                val toolResults = StringBuilder()
                 // Tool loop: max 3 tool rounds + one final answer round.
                 // v1.6 executed the round-3 tool then discarded the answer.
                 for (round in 0..3) {
@@ -253,8 +269,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     _streaming.value = sb.toString()
                     val reply = sb.toString().trim()
-                    val call = if (round < 3) ToolProtocol.parse(reply) else null
+                    val call = ToolProtocol.parse(reply)
                     if (call == null) { finalText = reply; break }
+                    if (round == 3) {
+                        // Fourth tool call: don't execute, don't leak raw
+                        // tool JSON as the answer either. (N4)
+                        finalText = "I kept reaching for tools instead of answering. " +
+                            "Based on what I found: " + toolResults.toString().take(600)
+                        break
+                    }
                     _streaming.value = ""
                     val result = tools.execute(call)
                     _toolCards.value = (_toolCards.value +
@@ -262,15 +285,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         .takeLast(20)
                     // Cap injection at 1,500 chars; full text stays on the
                     // card. One web_fetch shouldn't evict the whole brain. (P3)
+                    toolResults.append("${result.name}: ${result.output.take(400)}\n")
                     prompt = "Tool ${result.name} result:\n${result.output.take(1500)}\n\n" +
+                        "Earlier tool results:\n$toolResults\n" +
                         "Now answer Amy's message using this. Original message: $text"
                     finalText = ""
                 }
                 if (finalText.isBlank()) {
                     _notice.value = "Ember produced an empty reply. Try again, simpler."
-                } else if (chat.id !in deletedIds) {
+                } else {
                     chat.messages.add(Message("assistant", finalText))
-                    withContext(Dispatchers.IO) { chatStore.save(chat) }
+                    // Check-and-save under the same lock delete uses, so a
+                    // delete in the IO window can't resurrect the chat. (B8)
+                    withContext(Dispatchers.IO) {
+                        synchronized(deletedIds) {
+                            if (chat.id !in deletedIds) chatStore.save(chat)
+                        }
+                    }
                     refreshChats()
                     if (_current.value?.id == chat.id) _current.value = chat
                 }

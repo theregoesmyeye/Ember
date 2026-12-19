@@ -39,7 +39,9 @@ object UiProtocol {
             last = m.range.last + 1
         }
         if (last < text.length) {
-            val t = text.substring(last).trim()
+            var t = text.substring(last).trim()
+            val cut = t.indexOf("```ui")
+            if (cut >= 0) t = (t.substring(0, cut).trim() + "\n[interface failed to render]").trim()
             if (t.isNotEmpty()) out.add(Segment.Text(t))
         }
         if (out.isEmpty()) out.add(Segment.Text(text))

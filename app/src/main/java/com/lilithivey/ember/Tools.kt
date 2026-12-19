@@ -138,7 +138,10 @@ class Tools(
             }
         }.fold(
             onSuccess = { ToolResult(call.name, true, it.take(6000)) },
-            onFailure = { ToolResult(call.name, false, "Tool failed: ${it.message}") }
+            onFailure = {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                ToolResult(call.name, false, "Tool failed: ${it.message}")
+            }
         )
     }
 
@@ -176,18 +179,24 @@ class Tools(
             }
             return v
         }
-        private fun parseFactor(): Double = when (val t = tokens.getOrNull(pos++)) {
-            "(" -> { val v = parseExpr(); pos++; v } // skip ')'
-            "-" -> -parseFactor()
-            null -> error("Bad expression")
-            else -> t.toDouble()
+        private fun parseFactor(): Double {
+            val base = when (val t = tokens.getOrNull(pos++)) {
+                "(" -> { val v = parseExpr(); require(peek() == ")") { "Unbalanced parens" }; pos++; v }
+                "-" -> -parseFactor()
+                "+" -> parseFactor()
+                null -> error("Bad expression")
+                else -> t.toDoubleOrNull() ?: error("Bad token: $t")
+            }
+            // ^ exists. 2^10 is 1024, not 2. v1.6 disagreed, silently.
+            return if (peek() == "^") { pos++; Math.pow(base, parseFactor()) } else base
         }
+        fun atEnd(): Boolean = pos >= tokens.size
     }
 
     private fun calculate(expr: String): Double {
         val cleaned = expr.trim()
         require(cleaned.isNotEmpty()) { "Empty expression" }
-        val tokens = Regex("\\d+\\.?\\d*|[+\\-*/()^]").findAll(cleaned).map { it.value }.toList()
+        val tokens = Regex("\\d+\\.?\\d*|\\.\\d+|[+\\-*/()^]").findAll(cleaned).map { it.value }.toList()
         // Trailing garbage is an error, not a rounding suggestion.
         require(tokens.joinToString("") == cleaned.replace(" ", "")) { "Unrecognized characters in: $expr" }
         val parser = CalcParser(tokens)
@@ -203,11 +212,11 @@ class Tools(
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) return "Reminder NOT set: notification permission is denied, it would never show."
+        ) error("Reminder NOT set: notification permission is denied, it would never show.")
         val at = System.currentTimeMillis() + minutes * 60_000
         // Unique id per reminder. hashCode(text) meant two "call mom"
         // reminders ate each other. Persisted so reboot isn't amnesia.
-        val id = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        val id = ((System.currentTimeMillis() % 1_000_000_000L) * 1000 + (0..999).random()).toInt()
         ReminderStore.add(context, id, at, text)
         scheduleReminder(context, id, at, text)
         return "Reminder set for ${SimpleDateFormat("h:mm a", Locale.US).format(Date(at))}: $text"
@@ -308,7 +317,7 @@ object ReminderStore {
     fun add(c: Context, id: Int, at: Long, text: String) {
         val arr = org.json.JSONArray(prefs(c).getString("list", "[]"))
         arr.put(JSONObject().put("id", id).put("at", at).put("text", text))
-        prefs(c).edit().putString("list", arr.toString()).apply()
+        prefs(c).edit().putString("list", arr.toString()).commit()
     }
     fun remove(c: Context, id: Int) {
         val arr = org.json.JSONArray(prefs(c).getString("list", "[]"))

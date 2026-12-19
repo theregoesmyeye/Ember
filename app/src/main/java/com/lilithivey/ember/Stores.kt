@@ -141,9 +141,14 @@ class WorkspaceStore(context: Context) {
         require(target.isFile) { "No such file: $relative" }
         // Read capped, not whole-file-then-take. OOM is not a feature.
         return target.inputStream().bufferedReader().use { r ->
-            val buf = CharArray(8000)
-            val n = r.read(buf)
-            if (n <= 0) "" else String(buf, 0, n)
+            val sb = StringBuilder()
+            val buf = CharArray(4096)
+            while (sb.length < 8000) {
+                val n = r.read(buf, 0, minOf(buf.size, 8000 - sb.length))
+                if (n < 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
         }
     }
 
@@ -151,8 +156,18 @@ class WorkspaceStore(context: Context) {
         val terms = query.lowercase().split(Regex("\\s+")).filter { it.length > 2 }
         if (terms.isEmpty()) return emptyList()
         val hits = mutableListOf<String>()
+        fun capped(f: File): String = runCatching {
+            f.inputStream().bufferedReader().use { r ->
+                val sb = StringBuilder(); val buf = CharArray(8192)
+                while (sb.length < 64_000) {
+                    val n = r.read(buf, 0, minOf(buf.size, 64_000 - sb.length))
+                    if (n < 0) break; sb.append(buf, 0, n)
+                }
+                sb.toString()
+            }
+        }.getOrDefault("")
         val sources = persona.names().map { it to persona.read(it).take(64_000) } +
-            listNotes().take(50).map { it.name to runCatching { it.readText().take(64_000) }.getOrDefault("") }
+            listNotes().take(50).map { it.name to capped(it) }
         for ((name, text) in sources) {
             text.lines().forEach { line ->
                 if (terms.any { line.lowercase().contains(it) }) hits.add("[$name] ${line.trim()}")

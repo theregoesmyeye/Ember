@@ -70,8 +70,15 @@ class ModelStore(private val context: Context) {
 
     /** Promote a validated pending import into the import slot. */
     fun promotePendingImport(): File {
-        if (importedFile.exists()) importedFile.delete()
-        check(pendingImportFile.renameTo(importedFile)) { "Could not finalize import" }
+        // Keep the old import until the new one is safely in place.
+        val old = File(context.filesDir, "$IMPORTED_FILE_NAME.old")
+        if (old.exists()) old.delete()
+        if (importedFile.exists()) importedFile.renameTo(old)
+        if (!pendingImportFile.renameTo(importedFile)) {
+            if (old.exists()) old.renameTo(importedFile)
+            error("Could not finalize import")
+        }
+        old.delete()
         refreshStatus()
         return importedFile
     }
@@ -86,6 +93,19 @@ class ModelStore(private val context: Context) {
     }
 
     private fun gb(f: File): String = "%.2f GB".format(f.length() / 1e9)
+
+    /** Swap .part into place keeping the old stock until rename succeeds. */
+    private fun finalizeStock(part: File) {
+        val old = File(context.filesDir, "$MODEL_FILE_NAME.old")
+        if (old.exists()) old.delete()
+        if (stockFile.exists()) stockFile.renameTo(old)
+        if (!part.renameTo(stockFile)) {
+            if (old.exists()) old.renameTo(stockFile)
+            error("Could not finalize model file")
+        }
+        old.delete()
+        refreshStatus()
+    }
 
     suspend fun downloadStock(): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -103,9 +123,22 @@ class ModelStore(private val context: Context) {
             // Resume only on 206. A 200 means the server ignored Range and
             // is sending the whole file; appending it to the partial made
             // a corrupt 5 GB "model" in v1.6. Restart instead.
+            // 416 = partial already complete (killed before rename).
+            // Verify and promote it instead of bricking forever. (N3)
+            if (code == 416 && existing in 2_300_000_000L..2_900_000_000L) {
+                finalizeStock(part); return@runCatching stockFile
+            }
+            if (code == 416) { part.delete(); error("Stale partial discarded — tap download again.") }
             val resuming = existing > 0 && code == 206
             require(code == 200 || code == 206) { "Download HTTP $code" }
+            if (resuming) {
+                // 206 must actually start where we asked, or it's a splice.
+                val range = conn.getHeaderField("Content-Range") ?: ""
+                val start = Regex("bytes (\\d+)-").find(range)?.groupValues?.get(1)?.toLongOrNull()
+                require(start == existing) { "Server resumed at $start, expected $existing. Partial kept; retry." }
+            }
             if (existing > 0 && !resuming) existing = 0
+            val lengthKnown = conn.contentLengthLong > 0
             val total = (conn.contentLengthLong.takeIf { it > 0 } ?: 0L) + existing
             var lastPct = -1
             conn.inputStream.use { input ->
@@ -130,16 +163,17 @@ class ModelStore(private val context: Context) {
             // Verify size: against Content-Length when known, else against
             // the known ~2.58 GB with tolerance. ">50 MB" accepted truncated
             // downloads and error pages alike. Generous, not correct.
-            if (total > 0) check(part.length() == total) {
+            // Exact check only when length was actually known; chunked
+            // resume made total==existing and bricked the partial. (N3)
+            if (lengthKnown) check(part.length() == total) {
                 "Download truncated: ${part.length()} of $total bytes. Resume will retry."
             } else check(part.length() in 2_300_000_000L..2_900_000_000L) {
                 "Download size ${part.length()} is not the E2B model."
             }
-            if (stockFile.exists()) stockFile.delete()
-            check(part.renameTo(stockFile)) { "Could not finalize model file" }
-            refreshStatus()
+            finalizeStock(part)
             stockFile
         }.also { _downloadProgress.value = null }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 
     suspend fun importModel(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
@@ -175,5 +209,6 @@ class ModelStore(private val context: Context) {
             if (total > 0) check(tmp.length() == total) { "Import truncated: ${tmp.length()} of $total bytes" }
             tmp // pending; VM validates load, then promotes or discards
         }.also { _importProgress.value = null }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
 }

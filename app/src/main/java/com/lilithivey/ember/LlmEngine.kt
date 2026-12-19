@@ -104,6 +104,7 @@ class LlmEngine(private val context: Context) {
                 try {
                     engine = buildEngine(modelFile, gpu = true)
                     _backend.value = EngineBackend.GPU
+                } catch (ce: CancellationException) { throw ce
                 } catch (t: Throwable) {
                     lastError = t
                     // Pin only if CPU then succeeds (below). A bad model
@@ -121,6 +122,7 @@ class LlmEngine(private val context: Context) {
                         // Settings is the parole hearing.
                         prefs.edit().putString("gpu_disabled_fingerprint", Build.FINGERPRINT).apply()
                     }
+                } catch (ce: CancellationException) { throw ce
                 } catch (t: Throwable) {
                     _status.value = "Model failed to load: ${t.message}"
                     throw IllegalStateException(

@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -255,12 +256,12 @@ fun ChatScreen(vm: ChatViewModel, modifier: Modifier) {
             }
         }
         LazyColumn(state = listState, modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            items(messages, key = { it.ts.toString() + it.role + it.text.hashCode() }) { msg -> MessageBubble(msg, vm) }
-            items(toolCards, key = { it.name + it.output.hashCode() }) { card -> ToolCardView(card) }
+            itemsIndexed(messages, key = { i, m -> "m$i-${m.ts}" }) { _, msg -> MessageBubble(msg, vm) }
+            itemsIndexed(toolCards, key = { i, c -> "t$i-${c.name}" }) { _, card -> ToolCardView(card) }
             if (showStreaming) {
                 item { MessageBubble(Message("assistant", streaming), vm, isStreaming = true) }
             }
-            if (busy && !showStreaming) {
+            if (busy && streamingChatId == current?.id && !showStreaming) {
                 item {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(color = Amber, modifier = Modifier.size(18.dp))
