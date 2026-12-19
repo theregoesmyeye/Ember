@@ -31,9 +31,6 @@ jobs:
     - name: Decode debug keystore
       run: echo "${{ secrets.DEBUG_KEYSTORE_BASE64 }}" | base64 -d > debug.keystore
 
-    - name: Regenerate Gradle wrapper
-      run: gradle wrapper --gradle-version 9.3.1
-
     - name: Make gradlew executable
       run: chmod +x ./gradlew
 
