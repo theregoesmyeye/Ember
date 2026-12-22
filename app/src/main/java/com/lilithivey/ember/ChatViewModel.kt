@@ -91,7 +91,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun runPipeline(input: String) {
-        if (_pipelineStorageBusy.value || !opGuard("pipeline")) return
+        if (_pipelineStorageBusy.value) return
+        if (_busy.value) {
+            showNotice("Ember is already running a reply or pipeline.")
+            return
+        }
         val snapshot = _pipelineDraft.value
         val validation = PipelineValidator.validate(snapshot)
         if (!validation.valid) {
@@ -106,6 +110,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     override suspend fun generate(instruction: String, input: String): String {
                         val model = modelStore.activeFile()
                             ?: error("No local model. Import or download one in Settings first.")
+                        // Deterministic nodes don't need the model-operation guard.
+                        // Don't read a model file being replaced. Downloads must not gate arithmetic.
+                        check(!_importing.value && !(_downloading.value && model == modelStore.stockFile)) {
+                            "Local model replacement in progress — retry this model node after it finishes."
+                        }
                         val result = StringBuilder()
                         // No chat KV key, no tool protocol, no inherited history. A node is not the open chat.
                         engine.generate(model, instruction, input, sessionKey = null).collect { delta ->
@@ -116,13 +125,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         require(!text.contains("[truncated —")) { "Generation hit the engine output cap" }
                         return text
                     }
-                    override suspend fun calculate(expression: String): String {
-                        // The only tool in this slice. No model-generated tool calls or HTTP detours.
-                        require(expression.length <= 256) { "Calculator input exceeds 256 characters" }
-                        val result = tools.execute(ToolCall("calculate", org.json.JSONObject().put("expression", expression)))
-                        check(result.ok) { result.output }
-                        return result.output
-                    }
+
                 }
                 val output = PipelineExecutor(runtime).run(snapshot, input) { event ->
                     _pipelineRun.value = _pipelineRun.value.copy(events = _pipelineRun.value.events + event)

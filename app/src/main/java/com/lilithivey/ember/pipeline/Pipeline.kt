@@ -1,5 +1,6 @@
 package com.lilithivey.ember.pipeline
 
+import com.lilithivey.ember.LocalCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -136,7 +137,6 @@ data class NodeEvent(val nodeId: String, val state: NodeState, val detail: Strin
 
 interface PipelineRuntime {
     suspend fun generate(instruction: String, input: String): String
-    suspend fun calculate(expression: String): String
 }
 
 class PipelineExecutor(private val runtime: PipelineRuntime) {
@@ -179,7 +179,12 @@ class PipelineExecutor(private val runtime: PipelineRuntime) {
                         require(incoming.size == 1) { "Merge received two active branches; choose exactly one" }
                         putText("text", (incoming.values.single() as PipelineValue.Text).value)
                     }
-                    NodeKind.CALCULATE -> putText("text", runtime.calculate(text("expression")))
+                    NodeKind.CALCULATE -> {
+                        // Direct local arithmetic. A user plugin named calculate is still not a calculator.
+                        val expression = text("expression")
+                        require(expression.length <= 256) { "Calculator input exceeds 256 characters" }
+                        putText("text", LocalCalculator.evaluate(expression).toString())
+                    }
                     NodeKind.OUTPUT -> result = text("text")
                 }
                 currentCoroutineContext().ensureActive()

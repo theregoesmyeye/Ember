@@ -1,0 +1,42 @@
+# Pipeline network-boundary review — Dec 22, 2026
+
+Scope: existing offline skeleton in draft PR #1, plus the contract for future network-capable nodes. The brief retains web search/fetch, weather, HTTP plugins, the self-updater, and user-initiated model downloads. This is not an app-wide removal plan.
+
+Baselines: main commit `f9e842be20f54db2bbf589217caaf6a3ee9ae035`; first pipeline commit `dca77f3fe3b0a5193ee09b984d8aac423295df70`. Line references below point to those exact versions unless the amended code is explicitly described.
+
+| Entry point | Source location | Network boundary / finding |
+|---|---|---|
+| Run / validate / save / load | PR: `pipeline/PipelineScreen.kt` (59–80, 225–244); `ChatViewModel.kt` (60–145); `pipeline/PipelineStore.kt` (50–67) | Local state, coroutine, private file I/O. No URL dispatch. |
+| Lite-RT node | PR: `ChatViewModel.kt` (105–117); main: `LlmEngine.kt` (65–80, 172–199); `ModelStore.kt` (59–65) | Loads a selected local file and calls the native engine. Pipeline does not advertise or parse tool/UI calls, and returned text is not executed. Missing model fails without automatically downloading it. |
+| Calculator node | PR: `ChatViewModel.kt` (119–125), `pipeline/Pipeline.kt` (182) | **Silent-network loophole:** the original adapter calls `Tools.execute("calculate")`. In main `Plugins.kt` (31–44, 60), the name is user-defined; `Tools.kt` (132–139, 159–175) resolves enabled plugins before built-ins. When connected, a plugin named calculate can cause HTTP via `Plugins.kt` (108–132), without pipeline authorization. When offline it could wrongly block local arithmetic. The amendment extracts the existing pure arithmetic implementation to `LocalCalculator.kt` and calls it directly from the pipeline. Legacy chat/manual tool routing is unchanged. |
+| Input / Contains / If / Merge / Output | PR: `pipeline/Pipeline.kt` (170–184) | Pure local typed-value handling. The graph registry contains no HTTP or plugin type. No automatic routing to chat or downloader. |
+| Model operation guard | PR: `ChatViewModel.kt` (93–104); main: `ChatViewModel.kt` (699–707, 817–833) | Original pipeline guard rejected even model-free graphs while a download/import was in progress. Amended runner only blocks overlapping generation/storage; deterministic branches can run during a transfer. For a chosen inference node, an active-model import or stock replacement is still a visible guard pending engine-locked staging/promotion. Existing chat guard remains unchanged. |
+| Future online tool adapter (not wired into PR) | main: `Tools.kt` (130–162, 287–308, 309–383), `Plugins.kt` (108–141), `ChatViewModel.kt` (423–435, 800–815, 895–919) | Existing checks establish connectivity and some lazy Android permissions, not external-transmission consent. Tool/plugin identity, destination, payload and user authorization must be enforced at the call boundary before exposing these to pipelines. The existing plugin test bypasses the main tool dispatcher; pipeline must not call it. Existing HTTP helpers enable redirects; constrain each hop, not just the first URL. |
+| Independent launch/update work | main: `ChatViewModel.kt` (438–449, 540–576, 583–625); `Updater.kt` (53–65); `MainActivity.kt` (176–222, 829–837) | Startup can separately check GitHub when online. The check is asynchronous, checks connectivity, and does not acquire the generation busy guard; it is not triggered by running a graph. Its available-update dialog can be dismissed. Preserve updater; consider nonmodal automatic-update notification and bounded/cancellable background network work if launch responsiveness testing finds interference. Distinguish independent updater/download traffic from graph-attributed traffic; no claim that the entire existing app is network-free. |
+
+## Invariants for the online-node follow-up
+
+- Keep offline graph types present and usable regardless of connectivity. No online node may block editing, validation, opening the app, or independent local graph branches.
+- Explicit execution order: node reached → capability and identity resolved → check online state → check applicable local permission → user authorizes specific external transmission (or already granted an equally specific run-scoped authorization) → recheck state/identity/consent → request with finite timeout. A graph, prompt, imported JSON, provider redirect, or plugin named like a built-in cannot grant authorization. Any API that sends data bypassing this chain is out of bounds.
+- Authorization is scoped to the immutable graph/run snapshot, tool/plugin ID, HTTP method and external destination, plus visible information about data to be sent. No implicit approval for additional destinations, queue items with expanded disclosure, changed plugin configuration or hidden credentials. No automatically opened external URLs from model output.
+- BLOCKED_OFFLINE / BLOCKED_CONSENT / NEEDS_PERMISSION / FAILED / SKIPPED / CANCELLED are distinct. Online nodes emit no success value when blocked. A dependent required input does not become an empty success; propagate the reason. Independent valid paths continue; an explicit fallback can provide local output, and a merge only consumes actual successful values. If no Output can be reached, fail honestly. A surviving output after failed operations is a partial run with visible warnings. Cancellation must still terminate the whole run. Existing skeleton throws on node failures; this richer behavior is a prerequisite to enabling online nodes.
+- Finite node-level connect/read and total deadlines; no implicit retries of external side effects. Do not hold the native inference mutex across I/O. Separate future network waiting state from the generation guard; schedule independent local work, while still serializing LiteRT invocations. A network failure in legacy chat/tool paths should not prevent the following local turn; active model downloads must eventually stage separately and synchronize only the local promotion step.
+- Connectivity is a hint and gate, not evidence of a successful request. Test network loss after the preflight and after the request starts; never report a successful fetch without its actual result.
+- Existing legacy online features, user-initiated model downloads, and updater remain; no new network node or permission is added in this amendment.
+
+## Device acceptance / adversarial regression matrix (not executed)
+
+| Scenario | Expected |
+|---|---|
+| Cold start and reopen chat/editor in airplane mode | No network wait or update gate; installed-model chat, history, memory, local tools and graph editor usable. |
+| Showcase, model-free echo then installed-model reply | Both complete in airplane mode; actual reply on local model; skip branch recorded. No auto-download or HTTP. |
+| Calculate with enabled plugin also named calculate | Exact local arithmetic online and offline; no plugin requests with distinctive test endpoint; local arithmetic does not need permission or network. |
+| LLM outputs an apparent online tool or UI request | Plain text output only, no dispatch from pipeline. |
+| Start model transfer and lose connectivity | Model-free graph can run without waiting for transfer. Installed-model inference must not depend on remote success once safe staging/promotion is implemented. |
+| Future mixed branches: online input blocked, independent local result available | Online node blocked with reason; local branch and output complete, partial status identifies missing online result. |
+| Future online-only path offline or consent denied | Node blocked before HTTP, dependent nodes skipped; no output claimed. |
+| Network disappears or server stalls during authorized node | Bounded failure/cancellation, no native engine lock held; fallback/local branch and subsequent chat available. |
+| New/changed plugin, redirect, queue item with new payload, or stale authorization | Deny or obtain fresh explicit authorization before any external request. |
+| Updater stalls, fails, or finds a release | No generation/editor gate, no mandatory wait; user can continue and defer update. |
+
+Verification requires build authorization, a device with an installed local model, airplane-mode tests, and traffic observation while connected (including cold-launch background updater traffic separated from pipeline events). Static source checks alone cannot establish native SDK, OS-service, or device behavior.
