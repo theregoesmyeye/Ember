@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { CHAT, TOOLS, MEMORY, SETTINGS }
+enum class Screen { CHAT, TOOLS, MEMORY, SETTINGS, PIPELINES }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -267,6 +267,7 @@ fun AppRoot(
                 HorizontalDivider(color = Panel2)
                 listOf(
                     Screen.TOOLS to ("Tools" to Icons.Filled.Build),
+                    Screen.PIPELINES to ("Pipelines" to Icons.Filled.AccountTree),
                     Screen.MEMORY to ("Memory & persona" to Icons.Filled.Book),
                     Screen.SETTINGS to ("Settings" to Icons.Filled.Settings)
                 ).forEach { (target, labelIcon) ->
@@ -283,7 +284,7 @@ fun AppRoot(
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(current?.title ?: "Ember", maxLines = 1) },
+                    title = { Text(if (screen == Screen.PIPELINES) "Pipelines" else current?.title ?: "Ember", maxLines = 1) },
                     navigationIcon = {
                         IconButton(onClick = {
                             scope.launch { drawerState.open() }
@@ -320,6 +321,7 @@ fun AppRoot(
                 when (screen) {
                     Screen.CHAT -> ChatScreen(vm, Modifier.weight(1f))
                     Screen.TOOLS -> ToolsScreen(vm, online, Modifier.weight(1f))
+                    Screen.PIPELINES -> com.lilithivey.ember.pipeline.PipelineScreen(vm, Modifier.weight(1f))
                     Screen.MEMORY -> MemoryScreen(vm, Modifier.weight(1f))
                     Screen.SETTINGS -> SettingsScreen(vm, online, Modifier.weight(1f)) { vm.runSetupAgain() }
                 }

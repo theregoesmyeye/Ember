@@ -103,4 +103,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.litertlm.android)
     implementation(libs.sherpa.onnx)
+    // JVM tests only. Android's org.json stub is not an actual JSON parser.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
+

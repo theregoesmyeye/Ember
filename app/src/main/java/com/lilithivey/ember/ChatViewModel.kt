@@ -1,6 +1,8 @@
 package com.lilithivey.ember
 
 import android.app.Application
+import com.lilithivey.ember.pipeline.*
+import kotlinx.coroutines.flow.collect
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -39,6 +41,119 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val documentStore = DocumentStore(app)
     val voiceStore = VoiceStore(app)
     private val tools = Tools(app, workspace, persona, connectivity, profile, pluginStore, documentStore)
+
+    // Pipeline runs share the chat engine and the operation guard. Two brains are not in the budget.
+    private val pipelineStore = PipelineStore(app)
+    private val _pipelineDraft = MutableStateFlow(ShowcasePipeline.create())
+    val pipelineDraft = _pipelineDraft.asStateFlow()
+    // Null requests fit after the graph/viewport is ready. Navigation is not amnesia.
+    private val _pipelineViewport = MutableStateFlow<PipelineViewport?>(null)
+    val pipelineViewport = _pipelineViewport.asStateFlow()
+    fun setPipelineViewport(viewport: PipelineViewport) { _pipelineViewport.value = viewport }
+    fun requestPipelineFit() { _pipelineViewport.value = null }
+    data class PipelineRunUi(
+        val running: Boolean = false,
+        val events: List<NodeEvent> = emptyList(),
+        val output: String? = null,
+        val error: String? = null
+    )
+    private val _pipelineRun = MutableStateFlow(PipelineRunUi())
+    val pipelineRun = _pipelineRun.asStateFlow()
+    private val _pipelineStorageBusy = MutableStateFlow(false)
+    val pipelineStorageBusy = _pipelineStorageBusy.asStateFlow()
+
+    fun editPipeline(next: Pipeline) {
+        if (_pipelineRun.value.running || _pipelineStorageBusy.value) return
+        _pipelineDraft.value = next
+        _pipelineRun.value = PipelineRunUi()
+    }
+
+    fun savePipeline() = pipelineStorage(load = false)
+    fun loadPipeline() = pipelineStorage(load = true)
+
+    private fun pipelineStorage(load: Boolean) {
+        if (_pipelineRun.value.running || _pipelineStorageBusy.value) return
+        _pipelineStorageBusy.value = true
+        val snapshot = _pipelineDraft.value
+        viewModelScope.launch {
+            try {
+                if (load) {
+                    _pipelineDraft.value = withContext(Dispatchers.IO) { pipelineStore.load() }
+                    _pipelineRun.value = PipelineRunUi()
+                    requestPipelineFit()
+                    showNotice("Pipeline loaded.")
+                } else {
+                    withContext(Dispatchers.IO) { pipelineStore.save(snapshot) }
+                    showNotice("Pipeline draft saved on this phone.")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                showNotice("Pipeline storage failed: ${e.message}")
+            } finally {
+                _pipelineStorageBusy.value = false
+            }
+        }
+    }
+
+    fun runPipeline(input: String) {
+        if (_pipelineStorageBusy.value) return
+        if (_busy.value) {
+            showNotice("Ember is already running a reply or pipeline.")
+            return
+        }
+        val snapshot = _pipelineDraft.value
+        val validation = PipelineValidator.validate(snapshot)
+        if (!validation.wiringValid) {
+            _pipelineRun.value = PipelineRunUi(error = validation.issues.joinToString("; "))
+            return
+        }
+        _busy.value = true
+        _pipelineRun.value = PipelineRunUi(running = true)
+        generationJob = viewModelScope.launch {
+            try {
+                val runtime = object : PipelineRuntime {
+                    override suspend fun generate(instruction: String, input: String): String {
+                        val model = modelStore.activeFile()
+                            ?: error("No local model. Import or download one in Settings first.")
+                        // Deterministic nodes don't need the model-operation guard.
+                        // Best-effort only: check and load are not atomic. TODO(pipeline-model-promotion):
+                        // stage first, serialize promotion with engine load/unload under the engine mutex.
+                        // A stock transfer must not gate arithmetic or silently swap the active model.
+                        check(!_importing.value && !(_downloading.value && model == modelStore.stockFile)) {
+                            "Local model replacement in progress — retry this model node after it finishes."
+                        }
+                        val result = StringBuilder()
+                        // No chat KV key, no tool protocol, no inherited history. A node is not the open chat.
+                        engine.generate(model, instruction, input, sessionKey = null).collect { delta ->
+                            result.append(delta)
+                            require(result.length <= MAX_PIPELINE_TEXT) { "Node output exceeds character budget" }
+                        }
+                        val text = result.toString().trim()
+                        require(!text.contains("[truncated —")) { "Generation hit the engine output cap" }
+                        return text
+                    }
+
+                }
+                val output = PipelineExecutor(runtime).run(snapshot, input) { event ->
+                    _pipelineRun.value = _pipelineRun.value.copy(events = _pipelineRun.value.events + event)
+                }
+                _pipelineRun.value = _pipelineRun.value.copy(output = output)
+            } catch (ce: CancellationException) {
+                _pipelineRun.value = _pipelineRun.value.copy(error = "Cancelled")
+                throw ce
+            } catch (e: Exception) {
+                _pipelineRun.value = _pipelineRun.value.copy(error = e.message ?: "Pipeline failed")
+            } finally {
+                _pipelineRun.value = _pipelineRun.value.copy(running = false)
+                _busy.value = false
+            }
+        }
+    }
+
+    fun cancelPipeline() {
+        if (_pipelineRun.value.running) generationJob?.cancel()
+    }
 
     // Onboarding gate. Fresh installs see setup; existing installs
     // were migrated in PersonaStore and never see it uninvited.
