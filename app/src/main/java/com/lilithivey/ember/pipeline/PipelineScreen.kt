@@ -18,8 +18,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -33,13 +31,14 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 private const val NODE_WIDTH = 180f
-private const val NODE_HEIGHT = 100f
-private const val IN_Y = 11f
-private const val OUT_Y = 89f
+private const val NODE_HEIGHT = 160f
+private const val PORT_HEIGHT = 48f
+private const val IN_Y = PORT_HEIGHT / 2f
+private const val OUT_Y = NODE_HEIGHT - IN_Y
 private fun portX(index: Int, count: Int) = NODE_WIDTH * (index + 0.5f) / count
 
 private fun nodeColor(kind: NodeKind): Color = when (kind) {
-    NodeKind.IF, NodeKind.CONTAINS -> Blood
+    NodeKind.IF, NodeKind.CONTAINS, NodeKind.STARTS_WITH, NodeKind.STRIP_PREFIX -> Blood
     NodeKind.MERGE, NodeKind.OUTPUT -> Muted
     else -> Amber
 }
@@ -47,6 +46,8 @@ private fun nodeColor(kind: NodeKind): Color = when (kind) {
 private fun kindLabel(kind: NodeKind): String = when (kind) {
     NodeKind.LITE_RT -> "Lite-RT"
     NodeKind.CONTAINS -> "Contains"
+    NodeKind.STARTS_WITH -> "Starts with"
+    NodeKind.STRIP_PREFIX -> "Strip prefix"
     NodeKind.CALCULATE -> "Tool · Calculate"
     NodeKind.IF -> "If"
     NodeKind.INPUT -> "Input"
@@ -58,6 +59,7 @@ private fun kindLabel(kind: NodeKind): String = when (kind) {
 @Composable
 fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
     val pipeline by vm.pipelineDraft.collectAsStateWithLifecycle()
+    val viewport by vm.pipelineViewport.collectAsStateWithLifecycle()
     val run by vm.pipelineRun.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val storageBusy by vm.pipelineStorageBusy.collectAsStateWithLifecycle()
@@ -72,12 +74,37 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
     var prompt by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var showLog by remember { mutableStateOf(false) }
+    var showNodes by remember { mutableStateOf(false) }
+    var showIssues by remember { mutableStateOf(false) }
     var connectionError by remember { mutableStateOf<String?>(null) }
     var titleEdit by remember { mutableStateOf(false) }
     var newTitle by remember { mutableStateOf("") }
     fun edit(next: Pipeline) = vm.editPipeline(next)
     fun clearSelection() { selected = null; source = null; connectionError = null }
     val latest = remember(run.events) { run.events.associateBy { it.nodeId } }
+    fun selectOutput(endpoint: Endpoint) {
+        source = if (source == endpoint) null else endpoint
+        connectionError = null
+    }
+    fun connectInput(target: Endpoint) {
+        val start = source
+        if (start == null) { connectionError = "Select an output port first."; return }
+        val current = vm.pipelineDraft.value
+        val a = current.nodes.find { it.id == start.node }
+        val b = current.nodes.find { it.id == target.node }
+        val from = a?.let { NodeRegistry.spec(it.kind).outputs.find { p -> p.id == start.port } }
+        val to = b?.let { NodeRegistry.spec(it.kind).inputs.find { p -> p.id == target.port } }
+        when {
+            start.node == target.node -> connectionError = "A node cannot feed itself."
+            from == null || to == null || from.type != to.type -> connectionError = "Port types do not match."
+            current.edges.any { it.to == target } -> connectionError = "Input already connected. Remove its edge in the inspector."
+            current.edges.size >= MAX_PIPELINE_NODES * 2 -> connectionError = "Edge limit reached."
+            else -> {
+                edit(current.copy(edges = current.edges + PipelineEdge(start, target)))
+                source = null; connectionError = null
+            }
+        }
+    }
 
     MaterialTheme(colorScheme = darkColorScheme(
         primary = Amber, onPrimary = Charcoal, primaryContainer = Panel2, onPrimaryContainer = Bone,
@@ -98,18 +125,20 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                         color = Muted, fontSize = 12.sp)
                 }
                 if (run.running) Button(onClick = vm::cancelPipeline) { Text("Cancel") }
-                else Button(onClick = { prompt = true }, enabled = validation.valid && !busy && !storageBusy) { Text("Run") }
+                else Button(onClick = { prompt = true }, enabled = validation.wiringValid && !busy && !storageBusy) { Text("Run") }
                 Box {
                     IconButton(onClick = { menu = true }) { Text("⋮", color = Bone, fontSize = 24.sp) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Save draft") }, enabled = editable, onClick = { vm.savePipeline(); menu = false })
                         DropdownMenuItem(text = { Text("Load draft") }, enabled = editable, onClick = { clearSelection(); vm.loadPipeline(); menu = false })
                         DropdownMenuItem(text = { Text("Load Showcase") }, enabled = editable, onClick = {
-                            clearSelection(); edit(ShowcasePipeline.create()); menu = false
+                            clearSelection(); edit(ShowcasePipeline.create()); vm.requestPipelineFit(); menu = false
                         })
                         DropdownMenuItem(text = { Text("Rename") }, enabled = editable, onClick = {
                             newTitle = pipeline.title; titleEdit = true; menu = false
                         })
+                        DropdownMenuItem(text = { Text("Inspect node") }, onClick = { showNodes = true; menu = false })
+                        DropdownMenuItem(text = { Text("Wiring issues") }, onClick = { showIssues = true; menu = false })
                         DropdownMenuItem(text = { Text("Run log") }, onClick = { showLog = true; menu = false })
                     }
                 }
@@ -118,7 +147,8 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 PipelineCanvas(
                     pipeline = pipeline, modifier = Modifier.fillMaxSize(), editable = editable,
-                    source = source, nodeStates = latest,
+                    source = source, nodeStates = latest, viewport = viewport,
+                    currentViewport = { vm.pipelineViewport.value }, onViewport = vm::setPipelineViewport,
                     onSelect = { selected = it },
                     onMove = { id, dx, dy ->
                         val current = vm.pipelineDraft.value
@@ -127,28 +157,8 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                                 y = (it.y + dy).coerceIn(-100_000f,100_000f)) else it
                         }))
                     },
-                    onOutput = { source = if (source == it) null else it; connectionError = null },
-                    onInput = { target ->
-                        val start = source
-                        if (start == null) {
-                            connectionError = "Select an output port first."
-                        } else {
-                            val a = pipeline.nodes.find { it.id == start.node }
-                            val b = pipeline.nodes.find { it.id == target.node }
-                            val from = a?.let { NodeRegistry.spec(it.kind).outputs.find { p -> p.id == start.port } }
-                            val to = b?.let { NodeRegistry.spec(it.kind).inputs.find { p -> p.id == target.port } }
-                            when {
-                                start.node == target.node -> connectionError = "A node cannot feed itself."
-                                from == null || to == null || from.type != to.type -> connectionError = "Port types do not match."
-                                pipeline.edges.any { it.to == target } -> connectionError = "Input already connected. Remove its edge in the inspector."
-                                pipeline.edges.size >= MAX_PIPELINE_NODES * 2 -> connectionError = "Edge limit reached."
-                                else -> {
-                                    edit(pipeline.copy(edges = pipeline.edges + PipelineEdge(start, target)))
-                                    source = null; connectionError = null
-                                }
-                            }
-                        }
-                    }
+                    onOutput = ::selectOutput,
+                    onInput = ::connectInput
                 )
                 Box(Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
                     FloatingActionButton(onClick = { if (editable) addMenu = true }, containerColor = if (editable) Amber else Panel2,
@@ -161,8 +171,9 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                                 onClick = {
                                     val id = UUID.randomUUID().toString()
                                     val x = pipeline.nodes.minOfOrNull { it.x } ?: 0f
-                                    val y = (pipeline.nodes.maxOfOrNull { it.y } ?: -140f) + 140f
+                                    val y = (pipeline.nodes.maxOfOrNull { it.y } ?: -200f) + 200f
                                     edit(pipeline.copy(nodes = pipeline.nodes + PipelineNode(id, kind, kindLabel(kind), x, y.coerceAtMost(100_000f))))
+                                    vm.requestPipelineFit()
                                     addMenu = false; selected = id
                                 })
                         }
@@ -170,11 +181,12 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                 }
             }
             Column(Modifier.fillMaxWidth().background(Panel).padding(10.dp)) {
-                Text(if (validation.valid) "Pipeline is valid (wiring)" else "Pipeline invalid · ${validation.issues.size} issue(s)",
-                    color = if (validation.valid) Bone else Amber, fontWeight = FontWeight.Bold)
+                Text(if (validation.wiringValid) "Wiring valid · execution checked at run time" else "Wiring invalid · ${validation.issues.size} issue(s)",
+                    color = if (validation.wiringValid) Bone else Amber, fontWeight = FontWeight.Bold)
                 (connectionError ?: source?.let { "Select an input for ${it.port}." } ?: validation.issues.firstOrNull())?.let {
                     Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
+                if ((viewport?.zoom ?: 0f) < 1f) Text("Zoom to 100% to connect on canvas, or use Inspect node.", color = Muted, fontSize = 12.sp)
                 if (run.running || run.output != null || run.error != null) {
                     val status = when {
                         run.running -> "Running · ${latest.values.count { it.state == NodeState.SUCCEEDED }} completed"
@@ -193,15 +205,28 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                     OutlinedTextField(value = inspected.title, onValueChange = { value ->
                         edit(pipeline.copy(nodes = pipeline.nodes.map { if (it.id == inspected.id) it.copy(title = value.take(80)) else it }))
                     }, label = { Text("Title") }, enabled = editable, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    if (inspected.kind in setOf(NodeKind.CONTAINS, NodeKind.LITE_RT)) {
+                    if (inspected.kind in setOf(NodeKind.CONTAINS, NodeKind.STARTS_WITH, NodeKind.STRIP_PREFIX, NodeKind.LITE_RT)) {
                         OutlinedTextField(value = inspected.argument, onValueChange = { value ->
                             edit(pipeline.copy(nodes = pipeline.nodes.map { if (it.id == inspected.id) it.copy(argument = value.take(1000)) else it }))
-                        }, label = { Text(if (inspected.kind == NodeKind.LITE_RT) "Instruction" else "Text to match") },
+                        }, label = { Text(if (inspected.kind == NodeKind.LITE_RT) "Instruction" else if (inspected.kind == NodeKind.CONTAINS) "Text to match" else "Prefix") },
                             enabled = editable, modifier = Modifier.fillMaxWidth())
                     }
                     val spec = NodeRegistry.spec(inspected.kind)
                     Text("Inputs: " + spec.inputs.joinToString { "${it.id}: ${it.type}" }.ifBlank { "None" }, color = Muted)
                     Text("Outputs: " + spec.outputs.joinToString { "${it.id}: ${it.type}" }.ifBlank { "None" }, color = Muted)
+                    if (inspected.kind == NodeKind.MERGE) Text("Requires exactly one active input at run time.", color = Muted)
+                    spec.outputs.forEach { port ->
+                        OutlinedButton(onClick = { selectOutput(Endpoint(inspected.id, port.id)); selected = null },
+                            enabled = editable, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text("Select output: ${port.id} (${port.type})")
+                        }
+                    }
+                    spec.inputs.forEach { port ->
+                        OutlinedButton(onClick = { connectInput(Endpoint(inspected.id, port.id)); selected = null },
+                            enabled = editable && source != null, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text("Connect input: ${port.id} (${port.type})")
+                        }
+                    }
                     latest[inspected.id]?.let { Text("Run: ${it.state} ${it.detail}", color = Bone) }
                     pipeline.edges.filter { it.from.node == inspected.id || it.to.node == inspected.id }.forEach { edge ->
                         TextButton(enabled = editable, onClick = { edit(pipeline.copy(edges = pipeline.edges - edge)) }) {
@@ -217,6 +242,18 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
                 }
             }
         }
+        if (showNodes) AlertDialog(onDismissRequest = { showNodes = false }, title = { Text("Inspect node") },
+            text = { Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                pipeline.nodes.forEach { node ->
+                    TextButton(onClick = { selected = node.id; showNodes = false },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(node.title) }
+                }
+            } }, confirmButton = { TextButton(onClick = { showNodes = false }) { Text("Close") } })
+        if (showIssues) AlertDialog(onDismissRequest = { showIssues = false }, title = { Text("Wiring validation") },
+            text = { Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                if (validation.wiringValid) Text("Wiring valid. Active paths, merge choices and output availability are checked during execution.")
+                else validation.issues.forEach { Text(it, color = Bone) }
+            } }, confirmButton = { TextButton(onClick = { showIssues = false }) { Text("Close") } })
         if (titleEdit) AlertDialog(onDismissRequest = { titleEdit = false }, title = { Text("Pipeline title") },
             text = { OutlinedTextField(value = newTitle, onValueChange = { newTitle = it.take(100) }, singleLine = true) },
             confirmButton = { TextButton(onClick = { edit(pipeline.copy(title = newTitle.trim())); titleEdit = false },
@@ -225,13 +262,13 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
         if (prompt) AlertDialog(onDismissRequest = { prompt = false }, title = { Text("Run pipeline") },
             text = {
                 Column {
-                    Text("Runs locally. Lite-RT nodes require an installed model.", color = Muted)
+                    Text("Runs locally. Wiring validation does not guarantee an active Output path; merge choices and model availability are checked during execution.", color = Muted)
                     OutlinedTextField(value = input, onValueChange = { input = it.take(MAX_PIPELINE_TEXT) },
                         label = { Text("Input text") }, modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = { TextButton(onClick = { prompt = false; vm.runPipeline(input) },
-                enabled = input.isNotBlank() && !busy && validation.valid) { Text("Run") } },
+                enabled = input.isNotBlank() && !busy && validation.wiringValid) { Text("Run") } },
             dismissButton = { TextButton(onClick = { prompt = false }) { Text("Cancel") } })
         if (showLog) AlertDialog(onDismissRequest = { showLog = false }, title = { Text("Run log") },
             text = {
@@ -252,39 +289,45 @@ fun PipelineScreen(vm: ChatViewModel, modifier: Modifier = Modifier) {
 @Composable
 private fun PipelineCanvas(
     pipeline: Pipeline, modifier: Modifier, editable: Boolean, source: Endpoint?,
-    nodeStates: Map<String, NodeEvent>,
+    nodeStates: Map<String, NodeEvent>, viewport: PipelineViewport?,
+    currentViewport: () -> PipelineViewport?, onViewport: (PipelineViewport) -> Unit,
     onSelect: (String) -> Unit, onMove: (String, Float, Float) -> Unit,
     onOutput: (Endpoint) -> Unit, onInput: (Endpoint) -> Unit
 ) {
-    var zoom by remember { mutableFloatStateOf(0.8f) }
-    var pan by remember { mutableStateOf(Offset(24f, 24f)) }
+    val zoom = viewport?.zoom ?: 0.8f
+    val pan = Offset(viewport?.panX ?: 24f, viewport?.panY ?: 24f)
+    val readViewport by rememberUpdatedState(currentViewport)
+    val updateViewport by rememberUpdatedState(onViewport)
     val density = LocalDensity.current.density
     val move by rememberUpdatedState(onMove)
     BoxWithConstraints(modifier.background(Charcoal)) {
         fun fit() {
-            if (pipeline.nodes.isEmpty()) { zoom = 1f; pan = Offset(24f,24f); return }
+            if (pipeline.nodes.isEmpty()) { updateViewport(PipelineViewport(1f,24f,24f)); return }
             val left = pipeline.nodes.minOf { it.x }
             val top = pipeline.nodes.minOf { it.y }
             val width = pipeline.nodes.maxOf { it.x } - left + NODE_WIDTH
             val height = pipeline.nodes.maxOf { it.y } - top + NODE_HEIGHT
-            zoom = minOf((maxWidth.value - 32f) / width, (maxHeight.value - 32f) / height).coerceIn(0.15f, 1.8f)
-            pan = Offset((maxWidth.value - width * zoom) / 2 - left * zoom,
-                (maxHeight.value - height * zoom) / 2 - top * zoom)
+            val next = minOf((maxWidth.value - 32f) / width, (maxHeight.value - 32f) / height).coerceIn(0.001f, 1.8f)
+            updateViewport(PipelineViewport(next, (maxWidth.value - width * next) / 2 - left * next,
+                (maxHeight.value - height * next) / 2 - top * next))
         }
         fun changeZoom(factor: Float) {
             val center = Offset(maxWidth.value / 2, maxHeight.value / 2)
-            val next = (zoom * factor).coerceIn(0.15f, 1.8f)
-            pan = center - (center - pan) * (next / zoom)
-            zoom = next
+            val next = (zoom * factor).coerceIn(0.001f, 1.8f)
+            val offset = center - (center - pan) * (next / zoom)
+            updateViewport(PipelineViewport(next, offset.x, offset.y))
         }
-        LaunchedEffect(Unit) { fit() }
+        LaunchedEffect(viewport == null, pipeline.nodes.map { it.id }, maxWidth, maxHeight) {
+            if (readViewport() == null && maxWidth.value > 0 && maxHeight.value > 0) fit()
+        }
         val nodes = remember(pipeline.nodes) { pipeline.nodes.associateBy { it.id } }
         Canvas(Modifier.fillMaxSize().pointerInput(density) {
             detectTransformGestures { centroid, displacement, factor, _ ->
                 val at = centroid / density
-                val next = (zoom * factor).coerceIn(0.15f, 1.8f)
-                pan = at - (at - pan) * (next / zoom) + displacement / density
-                zoom = next
+                val current = readViewport() ?: PipelineViewport(0.8f, 24f, 24f)
+                val next = (current.zoom * factor).coerceIn(0.001f, 1.8f)
+                val offset = at - (at - Offset(current.panX, current.panY)) * (next / current.zoom) + displacement / density
+                updateViewport(PipelineViewport(next, offset.x, offset.y))
             }
         }) {
             val step = (20f * zoom * density).coerceAtLeast(8f)
@@ -325,38 +368,48 @@ private fun PipelineCanvas(
             val state = nodeStates[node.id]?.state
             key(node.id) {
                 Box(Modifier.offset { IntOffset((left*density).roundToInt(), (top*density).roundToInt()) }
-                    .requiredSize(NODE_WIDTH.dp, NODE_HEIGHT.dp)
-                    .graphicsLayer { scaleX = zoom; scaleY = zoom; transformOrigin = TransformOrigin(0f,0f) }
+                    .wrapContentSize(Alignment.TopStart, unbounded = true)
+                    .size((NODE_WIDTH * zoom).dp, (NODE_HEIGHT * zoom).dp)
                     .background(Panel, RoundedCornerShape(8.dp))
                     .border(1.dp, if (state == NodeState.FAILED) Blood else if (state == NodeState.RUNNING) Amber else Muted, RoundedCornerShape(8.dp))) {
-                    Column(Modifier.align(Alignment.Center).fillMaxWidth().height(54.dp)
-                        .background(shade.copy(alpha = 0.20f))
-                        .clickable { onSelect(node.id) }
-                        .pointerInput(node.id, editable, density) {
-                            if (editable) detectDragGestures { change, amount ->
-                                change.consume()
-                                move(node.id, amount.x / density, amount.y / density)
-                            }
-                        }.padding(horizontal = 5.dp, vertical = 2.dp),
-                        verticalArrangement = Arrangement.Center) {
-                        Text(kindLabel(node.kind), color = if (shade == Blood) Bone else shade, fontSize = 10.sp, maxLines = 1)
-                        Text(node.title, color = Bone, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        state?.let { Text(it.name.lowercase(), color = Amber, fontSize = 10.sp, maxLines = 1) }
+                    Row(Modifier.align(Alignment.Center).fillMaxWidth().height((64f * zoom).dp)
+                        .background(shade.copy(alpha = 0.20f)), verticalAlignment = Alignment.CenterVertically) {
+                        // Screen-space layout, not a transformed pointer layer. Divide screen pixels by density AND zoom.
+                        Box(Modifier.width((48f * zoom).dp).fillMaxHeight()
+                            .pointerInput(node.id, editable, density, zoom) {
+                                if (editable) detectDragGestures { change, amount ->
+                                    change.consume()
+                                    move(node.id, screenDeltaToCanvas(amount.x, density, zoom), screenDeltaToCanvas(amount.y, density, zoom))
+                                }
+                            }, contentAlignment = Alignment.Center) {
+                            Text("⠿", color = Muted, fontSize = (22f * zoom).sp)
+                        }
+                        // Separate tap and drag hit regions. Selecting a title never starts a drag.
+                        Column(Modifier.weight(1f).fillMaxHeight().clickable { onSelect(node.id) }
+                            .padding(horizontal = (4f * zoom).dp), verticalArrangement = Arrangement.Center) {
+                            Text(kindLabel(node.kind), color = if (shade == Blood) Bone else shade, fontSize = (11f * zoom).sp, maxLines = 1)
+                            Text(node.title, color = Bone, fontSize = (14f * zoom).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            state?.let { Text(it.name.lowercase(), color = Amber, fontSize = (10f * zoom).sp, maxLines = 1) }
+                        }
                     }
-                    Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(22.dp)) {
+                    Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().height((PORT_HEIGHT * zoom).dp)) {
                         spec.inputs.forEach { p ->
-                            Box(Modifier.weight(1f).fillMaxHeight().clickable(enabled = editable) { onInput(Endpoint(node.id,p.id)) },
+                            Box(Modifier.weight(1f).fillMaxHeight().clickable(enabled = editable && zoom >= 1f) { onInput(Endpoint(node.id,p.id)) },
                                 contentAlignment = Alignment.Center) {
-                                Text("● ${p.id}", color = if (p.type == PortType.BOOLEAN) Bone else Amber, fontSize = 10.sp, maxLines = 1)
+                                Text("${if (p.type == PortType.BOOLEAN) "◆ B" else "● T"} ${p.id}",
+                                    color = if (p.type == PortType.BOOLEAN) Bone else Amber, fontSize = (12f * zoom).sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(22.dp)) {
+                    Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height((PORT_HEIGHT * zoom).dp)) {
                         spec.outputs.forEach { p ->
                             val endpoint = Endpoint(node.id,p.id)
                             Box(Modifier.weight(1f).fillMaxHeight().background(if (source == endpoint) Blood else Color.Transparent)
-                                .clickable(enabled = editable) { onOutput(endpoint) }, contentAlignment = Alignment.Center) {
-                                Text("● ${p.id}", color = if (p.type == PortType.BOOLEAN) Bone else Amber, fontSize = 10.sp, maxLines = 1)
+                                .clickable(enabled = editable && zoom >= 1f) { onOutput(endpoint) }, contentAlignment = Alignment.Center) {
+                                Text("${if (p.type == PortType.BOOLEAN) "◆ B" else "● T"} ${p.id}",
+                                    color = if (p.type == PortType.BOOLEAN) Bone else Amber, fontSize = (12f * zoom).sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -367,6 +420,7 @@ private fun PipelineCanvas(
             Button(onClick = { changeZoom(1.25f) }, contentPadding = PaddingValues(8.dp)) { Text("Zoom +") }
             Button(onClick = { changeZoom(0.8f) }, contentPadding = PaddingValues(8.dp)) { Text("Zoom −") }
             Button(onClick = { fit() }, contentPadding = PaddingValues(8.dp)) { Text("Fit") }
+            Text("${(zoom * 100).roundToInt()}%", color = Bone, fontSize = 12.sp, modifier = Modifier.background(Panel).padding(4.dp))
         }
     }
 }

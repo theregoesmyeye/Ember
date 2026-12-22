@@ -46,6 +46,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val pipelineStore = PipelineStore(app)
     private val _pipelineDraft = MutableStateFlow(ShowcasePipeline.create())
     val pipelineDraft = _pipelineDraft.asStateFlow()
+    // Null requests fit after the graph/viewport is ready. Navigation is not amnesia.
+    private val _pipelineViewport = MutableStateFlow<PipelineViewport?>(null)
+    val pipelineViewport = _pipelineViewport.asStateFlow()
+    fun setPipelineViewport(viewport: PipelineViewport) { _pipelineViewport.value = viewport }
+    fun requestPipelineFit() { _pipelineViewport.value = null }
     data class PipelineRunUi(
         val running: Boolean = false,
         val events: List<NodeEvent> = emptyList(),
@@ -75,6 +80,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (load) {
                     _pipelineDraft.value = withContext(Dispatchers.IO) { pipelineStore.load() }
                     _pipelineRun.value = PipelineRunUi()
+                    requestPipelineFit()
                     showNotice("Pipeline loaded.")
                 } else {
                     withContext(Dispatchers.IO) { pipelineStore.save(snapshot) }
@@ -98,7 +104,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         val snapshot = _pipelineDraft.value
         val validation = PipelineValidator.validate(snapshot)
-        if (!validation.valid) {
+        if (!validation.wiringValid) {
             _pipelineRun.value = PipelineRunUi(error = validation.issues.joinToString("; "))
             return
         }
@@ -111,7 +117,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         val model = modelStore.activeFile()
                             ?: error("No local model. Import or download one in Settings first.")
                         // Deterministic nodes don't need the model-operation guard.
-                        // Don't read a model file being replaced. Downloads must not gate arithmetic.
+                        // Best-effort only: check and load are not atomic. TODO(pipeline-model-promotion):
+                        // stage first, serialize promotion with engine load/unload under the engine mutex.
+                        // A stock transfer must not gate arithmetic or silently swap the active model.
                         check(!_importing.value && !(_downloading.value && model == modelStore.stockFile)) {
                             "Local model replacement in progress — retry this model node after it finishes."
                         }
@@ -1077,4 +1085,3 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 }
-

@@ -10,7 +10,7 @@ const val MAX_PIPELINE_NODES = 64
 const val MAX_PIPELINE_TEXT = 4000
 
 enum class PortType { TEXT, BOOLEAN }
-enum class NodeKind { INPUT, LITE_RT, CONTAINS, IF, MERGE, CALCULATE, OUTPUT }
+enum class NodeKind { INPUT, LITE_RT, CONTAINS, STARTS_WITH, STRIP_PREFIX, IF, MERGE, CALCULATE, OUTPUT }
 data class Port(val id: String, val type: PortType, val required: Boolean = true)
 data class NodeSpec(val inputs: List<Port>, val outputs: List<Port>)
 
@@ -21,6 +21,8 @@ object NodeRegistry {
         NodeKind.INPUT to NodeSpec(emptyList(), listOf(text("text"))),
         NodeKind.LITE_RT to NodeSpec(listOf(text("text")), listOf(text("text"))),
         NodeKind.CONTAINS to NodeSpec(listOf(text("text")), listOf(bool("matched"))),
+        NodeKind.STARTS_WITH to NodeSpec(listOf(text("text")), listOf(bool("matched"))),
+        NodeKind.STRIP_PREFIX to NodeSpec(listOf(text("text")), listOf(text("text"))),
         NodeKind.IF to NodeSpec(listOf(text("text"), bool("condition")), listOf(text("true"), text("false"))),
         NodeKind.MERGE to NodeSpec(listOf(text("first", false), text("second", false)), listOf(text("text"))),
         NodeKind.CALCULATE to NodeSpec(listOf(text("expression")), listOf(text("text"))),
@@ -33,6 +35,8 @@ data class PipelineNode(
     val id: String, val kind: NodeKind, val title: String,
     val x: Float, val y: Float, val argument: String = ""
 )
+data class PipelineViewport(val zoom: Float, val panX: Float, val panY: Float)
+internal fun screenDeltaToCanvas(pixels: Float, density: Float, zoom: Float): Float = pixels / (density * zoom)
 data class Endpoint(val node: String, val port: String)
 data class PipelineEdge(val from: Endpoint, val to: Endpoint)
 data class Pipeline(
@@ -43,7 +47,7 @@ data class Pipeline(
 )
 
 data class Validation(val issues: List<String>, val order: List<String>) {
-    val valid: Boolean get() = issues.isEmpty()
+    val wiringValid: Boolean get() = issues.isEmpty()
 }
 
 object PipelineValidator {
@@ -62,12 +66,12 @@ object PipelineValidator {
             if (node.title.isBlank() || node.title.length > 80) issues += "Invalid node title: ${node.id}"
             if (!node.x.isFinite() || !node.y.isFinite() || kotlin.math.abs(node.x) > 100_000 || kotlin.math.abs(node.y) > 100_000)
                 issues += "Invalid position: ${node.id}"
-            if (node.kind in setOf(NodeKind.LITE_RT, NodeKind.CONTAINS) && node.argument.isBlank())
+            if (node.kind in setOf(NodeKind.LITE_RT, NodeKind.CONTAINS, NodeKind.STARTS_WITH, NodeKind.STRIP_PREFIX) && node.argument.isBlank())
                 issues += "${node.title}: argument is required"
             if (node.argument.length > 1000) issues += "${node.title}: argument exceeds 1000 characters"
         }
         val usable = mutableListOf<PipelineEdge>()
-        val occupied = mutableSetOf<Endpoint>()
+        val inputCounts = pipeline.edges.groupingBy { it.to }.eachCount()
         for (edge in pipeline.edges) {
             val source = nodes[edge.from.node]
             val target = nodes[edge.to.node]
@@ -77,9 +81,12 @@ object PipelineValidator {
                 issues += "Unknown endpoint: ${edge.from} → ${edge.to}"
                 continue
             }
-            if (!occupied.add(edge.to)) issues += "Multiple connections to ${target?.title ?: edge.to.node}.${input.id}"
-            if (out.type != input.type) issues += "Type mismatch: ${out.type} → ${input.type}"
-            usable += edge
+            val duplicate = inputCounts.getValue(edge.to) > 1
+            val mismatch = out.type != input.type
+            if (duplicate) issues += "Multiple connections to ${target?.title ?: edge.to.node}.${input.id}"
+            if (mismatch) issues += "Type mismatch: ${out.type} → ${input.type}"
+            // No arbitrary winner. A contested input has no valid incoming edge.
+            if (!duplicate && !mismatch) usable += edge
         }
         for (node in pipeline.nodes) {
             val incoming = usable.filter { it.to.node == node.id }
@@ -142,7 +149,7 @@ interface PipelineRuntime {
 class PipelineExecutor(private val runtime: PipelineRuntime) {
     suspend fun run(pipeline: Pipeline, input: String, event: (NodeEvent) -> Unit): String {
         val validation = PipelineValidator.validate(pipeline)
-        require(validation.valid) { validation.issues.joinToString("; ") }
+        require(validation.wiringValid) { validation.issues.joinToString("; ") }
         require(input.isNotBlank() && input.length <= MAX_PIPELINE_TEXT) { "Input must be 1–$MAX_PIPELINE_TEXT characters" }
         val values = mutableMapOf<Endpoint, PipelineValue>()
         val nodes = pipeline.nodes.associateBy { it.id }
@@ -171,6 +178,12 @@ class PipelineExecutor(private val runtime: PipelineRuntime) {
                     NodeKind.INPUT -> putText("text", input)
                     NodeKind.LITE_RT -> putText("text", runtime.generate(node.argument, text("text")))
                     NodeKind.CONTAINS -> put("matched", PipelineValue.Flag(text("text").contains(node.argument, ignoreCase = true)))
+                    NodeKind.STARTS_WITH -> put("matched", PipelineValue.Flag(text("text").startsWith(node.argument, ignoreCase = true)))
+                    NodeKind.STRIP_PREFIX -> {
+                        val value = text("text")
+                        require(value.startsWith(node.argument, ignoreCase = true)) { "Expected prefix was not present" }
+                        putText("text", value.drop(node.argument.length).trimStart())
+                    }
                     NodeKind.IF -> {
                         val condition = (incoming.getValue("condition") as PipelineValue.Flag).value
                         putText(if (condition) "true" else "false", text("text"))
@@ -197,7 +210,7 @@ class PipelineExecutor(private val runtime: PipelineRuntime) {
                 throw failure
             }
         }
-        return checkNotNull(result) { "No active path reached Output" }
+        return checkNotNull(result) { "Wiring valid, but no active path reached Output at runtime" }
     }
 }
 
@@ -210,18 +223,20 @@ object ShowcasePipeline {
             title = "Showcase — offline",
             nodes = listOf(
                 node("in", NodeKind.INPUT, "Input", 200, 24),
-                node("check", NodeKind.CONTAINS, "Echo request?", 24, 180, "echo:"),
-                node("branch", NodeKind.IF, "Choose path", 200, 336),
-                node("reply", NodeKind.LITE_RT, "Chat reply", 376, 492,
+                node("check", NodeKind.STARTS_WITH, "Echo request?", 24, 224, "echo:"),
+                node("branch", NodeKind.IF, "Choose path", 224, 424),
+                node("strip", NodeKind.STRIP_PREFIX, "Strip echo prefix", 24, 624, "echo:"),
+                node("reply", NodeKind.LITE_RT, "Chat reply", 424, 624,
                     "Answer the supplied text concisely. Do not call tools or claim online access."),
-                node("merge", NodeKind.MERGE, "Join selected path", 200, 648),
-                node("out", NodeKind.OUTPUT, "Output", 200, 804)
+                node("merge", NodeKind.MERGE, "Join selected path", 224, 824),
+                node("out", NodeKind.OUTPUT, "Output", 224, 1024)
             ),
             edges = listOf(
                 edge("in", "text", "check", "text"),
                 edge("in", "text", "branch", "text"),
                 edge("check", "matched", "branch", "condition"),
-                edge("branch", "true", "merge", "first"),
+                edge("branch", "true", "strip", "text"),
+                edge("strip", "text", "merge", "first"),
                 edge("branch", "false", "reply", "text"),
                 edge("reply", "text", "merge", "second"),
                 edge("merge", "text", "out", "text")
